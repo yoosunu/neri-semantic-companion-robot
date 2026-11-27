@@ -6,6 +6,7 @@
   입력  neri/event     String JSON {"type": contact|approach|arrive|glance, "id": 트랙}  ← look 이 트리거 때
         people         scr_interfaces/People ← face_perception (얼굴이 보이나만 씀)
         scan           LiDAR — SLEEP·DOZE 일 때 "비어 있던 곳에 새로 들어옴" (lidar_motion) → 자극 (빔 20 개↑ 중, 아니면 약)
+        voice/call     말소리 (voice_node, 11-27) → 자극 세기 2, 그 방향 (SLEEP·DOZE 에서만 쓰임: 얕은 잠·꾸벅은 깸, 깊은 잠은 뒤척임)
         imu            IMU — SLEEP 일 때만 톡톡 (imu_touch) → 강한 자극. 고개 명령 뒤 1 s·바퀴 움직임 중엔 안 셈
                        (11-14: 꾸벅 중엔 자기 흔들림을 톡으로 셈 → 꾸벅 중엔 안 봄)
         pantilt/cmd, odom   자기가 만든 흔들림 빼기용 (efference copy)
@@ -57,6 +58,7 @@ class ExecutiveNode(Node):
         self.create_subscription(People, "people", self.on_people, 10)
         self.create_subscription(LaserScan, "scan", self.on_scan, qos_profile_sensor_data)
         self.create_subscription(Imu, "imu", self.on_imu, 20)
+        self.create_subscription(String, "voice/call", self.on_call, 10)
         self.create_subscription(Float32MultiArray, "pantilt/cmd", lambda m: setattr(self, "head_t", time.time()), 10)
         self.create_subscription(Odometry, "odom", self.on_odom, 10)
         self.pub = self.create_publisher(String, "neri/profile", 10)
@@ -89,6 +91,16 @@ class ExecutiveNode(Node):
             s = 2 if self.motion.last >= 20 else 1
             self.stimuli.append(("lidar", s, round(pan, 1)))
             self.get_logger().info(f"STIM LiDAR: 빔 {self.motion.last} 개 들어옴, 팬 {pan:.0f}° 쪽, 세기 {s}")
+
+    def on_call(self, m):
+        if self.ex.mode not in ("SLEEP", "DOZE"):
+            return                                          # 깨어 있을 땐 look 이 돌아봄
+        try:
+            pan = round(float(json.loads(m.data)["pan"]), 1)
+        except (ValueError, KeyError, TypeError):
+            return
+        self.stimuli.append(("voice", 2, pan))
+        self.get_logger().info(f"STIM 목소리: 팬 {pan:+.0f}° 쪽, 세기 2")
 
     def on_imu(self, m):
         now = time.time()

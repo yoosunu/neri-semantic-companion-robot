@@ -17,6 +17,17 @@
             nods 번째는 안 깸: 스르르륵 → 툭 → 천천히 끝까지 숙임 → "asleep" 알림 (executive 가 SLEEP)
     glance  힐끗 (executive 가 head=glance + glance {"id","pan","tilt"}, 11-18 안경 쓰기): 그 방향으로 빠르게 → 가만히
             (그동안 inspect 노드가 YOLOE). head 가 다시 free 가 되면 힐끗 전 모드·자세로 빠르게 돌아옴. 트리거 알림은 계속
+    voice   (11-27 마이크) 말소리가 들리면 그 방향(팬)으로 천천히 (CALM_DPS — 11-28 Jasper: 빠른 서보는 소리가 큼, 급할 일 없음)
+            → 도착 뒤 HEAR_S 동안 그쪽(±HEAR_NEAR) 얼굴만 찾음 → 찾으면 attend.
+            그동안 원래 보던 사람·다른 쪽 트리거로는 안 돌아감 (돌자마자 0.5 s 남은 옛 얼굴로 되돌아가지 않게). 이미 그쪽(±HEAR_SAME)이면 안 돌아봄
+            빙 돌기 금지 (11-28 Jasper): 팬은 −180~180 에서 안 넘어감 (선) → 뒤로 짧은데 앞을 지나 길게 돌아야 하는 경우
+              (실제 거리 > 180° 이고 지금 쪽 끝 (±179°) 에서 소리까지 ≤ HEAR_EDGE) 엔 그 끝까지만 (뒤에서 부른 사람은 화면 안).
+              그 끝이 HEAR_SAME 안이면 안 움직임 (보고 있는 걸로 침). v1 (같은 날) 은 '둘 다 |팬| > 120' 일 때만이라
+              고개 −100° + 소리 +160° 가 앞을 지나 260° 돌았음
+            돌아보는 중 (서보가 도는 동안) 에 온 부름은 무시 (11-28 Jasper: 한 번 명령을 받았으면 돌 때까지는 안 들음.
+              예전: voice_node 가 고개 명령마다 1.5 s 귀를 막음 → 쳐다보는 중 잔 보정마다 막혀 47~93% 를 못 들음)
+            ※ 지금은 모든 말소리 = 부름 (방향 확인용). 목표는 "네리야" 음성인식 뒤에만
+            잠·꾸벅·힐끗 중엔 무시 (깨우기는 executive 가 voice 자극으로). 소리 판단은 nodes/perception/voice.py
     sleep   잠 (executive 가 head=sleep). 고개 끝까지 숙임. 뒤척임(stir) = 살짝 움직였다 다시
             깨기 (head 가 free 로): wake.strength strong = 번쩍 + 자극 쪽(dir)으로 / weak = 천천히 들고 두리번
   11-14 사령관 v1: **언제** 졸고 자고 깨는지는 executive (nodes/behavior/executive_brain.py) 가 정함.
@@ -81,6 +92,14 @@ FOLLOW_YAW, FOLLOW_HOLD, FOLLOW_OFF = 30.0, 1.0, 30.0
 FLINCH_RATIO = 1.6
 NOD_ON = False                       # ⑤ 따라 끄덕: pitch 가 거칠어 실물 보고 켬
 TILT_HOME, TILT_DOZE, TILT_SLEEP = 10.0, -5.0, -30.0
+HEAR_S = 4.0                         # 소리 쪽을 본 뒤 이만큼은 그쪽 얼굴만 (11-27)
+HEAR_NEAR = 40.0                     # 소리 방향 ± 이 안의 얼굴 = 부른 사람 (11-27 DOA 오차 ±30° + 여유)
+HEAR_SAME = 30.0                     # 고개가 이미 이 안을 보고 있으면 안 돌아봄
+HEAR_EDGE = 45.0                     # 앞을 지나 빙 돌아야 할 때, 지금 쪽 끝에서 소리까지 이 안이면 끝까지만 (11-28)
+
+
+def _wrap(a):
+    return (a + 180.0) % 360.0 - 180.0
 
 
 class Brain:
@@ -113,6 +132,7 @@ class Brain:
         self.follow_done = None              # 시선 따라가기: 이번 고개 돌림에 이미 했나 (away_t)
         self.pre_glance = None               # 힐끗 전 (모드, 이유, 팬, 틸트) — 끝나면 돌아감
         self.glance_aim = None               # 지금 힐끗 목표 (팬, 틸트). 따라보기 (11-20) 로 바뀌면 다시 겨눔
+        self.heard = None                    # 마지막 말소리 (시각, 팬) — 11-27
 
     # ---------- 작은 도구 ----------
     def move(self, out, now, pan, tilt, spd=0, acc=0, settle=SETTLE):
@@ -123,7 +143,7 @@ class Brain:
 
     def calm(self, out, now, pan, tilt, dps, settle=0.6):
         """천천히 이동: 거리 / 속도 만큼 걸린다고 보고 그동안은 안 움직임"""
-        d = max(abs((pan - self.pan + 180.0) % 360.0 - 180.0), abs(tilt - self.tilt))
+        d = max(abs(_wrap(pan) - self.pan), abs(tilt - self.tilt))   # 11-28: 서보는 −180~180 안에서만 (짧은 쪽 아님)
         self.move(out, now, pan, tilt, max(5, int(dps * STEPS_PER_DEG)), CALM_ACC, settle=d / dps + settle)
 
     def play(self, now, steps):
@@ -137,6 +157,38 @@ class Brain:
             t += 0.7
         steps += [(0.4, ("led", LED_FLASH)), (t + 0.6, ("led", LED_AWAKE))]
         self.play(now, steps)
+
+    def hearing(self, now):
+        return self.heard is not None and now - self.heard[0] < HEAR_S
+
+    def near_heard(self, p):
+        return abs(_wrap(p["pan"] - self.heard[1])) <= HEAR_NEAR
+
+    def hear(self, now, pan):
+        """말소리 (11-27): 그 방향(팬 °, + = 오른쪽)으로 천천히 돌아봄 (11-28). 동작 목록을 돌려줌"""
+        out = []
+        if self.head != "free" or self.mode in ("sleep", "doze", "glance"):
+            return out
+        if self.heard is not None and now < self.heard[0]:
+            return out                                       # 아직 돌아보는 중 (도착 전)
+        if abs(_wrap(pan - self.pan)) <= HEAR_SAME:
+            return out                                       # 이미 그쪽을 보는 중
+        pan = _wrap(pan)
+        edge = -179.0 if self.pan < 0 else 179.0
+        if abs(pan - self.pan) > 180.0 and abs(_wrap(pan - edge)) <= HEAR_EDGE:
+            if abs(edge - self.pan) <= HEAR_SAME:           # 앞을 지나 빙 도는 대신 지금 쪽 끝까지만
+                return out                                   # 이미 끝 근처 = 보고 있는 걸로 침
+            pan = edge
+        self.clip = []
+        travel = abs(_wrap(pan) - self.pan) / CALM_DPS       # 실제 서보는 −180~180 안에서만 → 그 거리
+        self.heard = (now + travel, float(pan))              # 도착한 뒤부터 HEAR_S
+        self.target = None
+        self.set_mode("scan", "voice", now)
+        self.until = now + travel + HEAR_S                   # 그동안 두리번 안 함
+        self.calm(out, now, pan, TILT_HOME + 5.0, CALM_DPS)  # 천천히
+        self.events.append(("voice", -1))
+        self.last_trig = (round(now, 1), "voice", -1)
+        return out
 
     def set_mode(self, mode, reason, now):
         if mode != self.mode or reason != self.reason:
@@ -276,6 +328,8 @@ class Brain:
                 self.until = now + end + self.rng.uniform(*NOD_GAP)
             return out
 
+        if self.hearing(now):
+            trig = [(n, p) for n, p in trig if self.near_heard(p)]   # 소리 쪽을 보는 중: 그쪽 사람 트리거만
         if trig:
             name, p = trig[0]
             self.last_trig = (round(now, 1), name, p["id"])
@@ -336,8 +390,9 @@ class Brain:
             side = self.rng.choice((-1, 1)) * self.rng.uniform(*IDLE_OFF)
             self.calm(out, now, self.tpan + side, self.ttilt + self.rng.uniform(-10, 10), CALM_DPS)
         elif self.mode == "scan":
-            if visible:
-                self.attend(out, now, "found", max(visible, key=lambda p: p["px"]))
+            cand = [p for p in visible if self.near_heard(p)] if self.hearing(now) else visible
+            if cand:
+                self.attend(out, now, "voice" if self.hearing(now) else "found", max(cand, key=lambda p: p["px"]))
             elif SCAN_ON and now - self.seen_t > SCAN_AFTER and now > self.until:
                 self.until = now + self.rng.uniform(*SCAN_EVERY)
                 choices = [x for x in SCAN_PANS if abs(x - self.pan) > 20.0]

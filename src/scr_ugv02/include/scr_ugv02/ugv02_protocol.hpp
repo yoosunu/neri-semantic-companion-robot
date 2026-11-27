@@ -42,6 +42,10 @@ struct Feedback
   int ax{0}, ay{0}, az{0};   // accelerometer, raw (az ≈ 8500 at rest ≈ 1 g)  [scale 가정]
   int gx{0}, gy{0}, gz{0};   // gyro, raw — use gyro_to_rad_s(gz - bias)      [확인 ±5%]
   double voltage{0.0};  // battery, V                               [확인]
+  // v8.8 (11-28): pan-tilt module ON → the same line also carries the servos' MEASURED angles (encoder), e.g.
+  //   ..."v":1235,"pan":0.17582418,"tilt":9.670330048}  (logs/run_1126/nav_0146.log). Degrees, same sign as /pantilt/cmd.
+  bool has_pantilt{false};
+  double pan_deg{0.0}, tilt_deg{0.0};
 };
 
 // Ask the chassis to stream T:1001 continuously. (Real board: already ON by default; harmless to send.)
@@ -70,6 +74,11 @@ inline bool parse_feedback(const std::string & line, Feedback & out)
     f.ax = j.value("ax", 0); f.ay = j.value("ay", 0); f.az = j.value("az", 0);
     f.gx = j.value("gx", 0); f.gy = j.value("gy", 0); f.gz = j.value("gz", 0);
     f.voltage = j.value("v", 0.0) * kVoltsPerUnit;
+    if (j.contains("pan") && j.contains("tilt")) {   // v8.8: only with the pan-tilt module
+      f.has_pantilt = true;
+      f.pan_deg = j.value("pan", 0.0);
+      f.tilt_deg = j.value("tilt", 0.0);
+    }
   } catch (const nlohmann::json::exception &) {   // a field had the wrong type, e.g. "L":"abc"
     return false;
   }

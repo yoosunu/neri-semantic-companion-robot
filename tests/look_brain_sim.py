@@ -298,5 +298,78 @@ lb.SCAN_ON = True
 mv = [t for t, m, _, a in log for x in a if x[0] == "move"]
 check("25 scan 끄면 두리번 안 함", len(mv) == 1 and mv[0] == 0.0, mv)
 
+# 26~28. 말소리 (11-27 마이크): 소리 쪽으로 돌아봄 → 그쪽 얼굴을 쳐다봄. 돌자마자 옛 사람에게 되돌아가지 않음
+def run_hear(world, secs, hears, b=None):
+    """hears: {시각: 팬} 그 시각에 brain.hear"""
+    b = b or lb.Brain(random.Random(1))
+    log, t = [], 0.0
+    while t < secs:
+        acts = b.set_head("free", t) + b.tick(t, world(t), False)
+        if round(t, 1) in hears:
+            acts += b.hear(t, hears[round(t, 1)])
+        log.append((round(t, 1), b.mode, b.reason, acts, b.target))
+        t = round(t + DT, 6)
+    return b, log
+
+
+# 26. 아무도 안 보임 → 소리(팬 +100) → 그쪽으로 빠르게. 1.5 s 뒤 그쪽 얼굴 (+90) 이 보이면 쳐다봄
+world = lambda t: [person(pan=90.0, pid=7)] if t >= 11.5 else []
+b, log = run_hear(world, 16, {10.0: 100.0})
+mv = [(tt, x) for tt, m, r, a, _ in log if 10.0 <= tt < 10.1 for x in a if x[0] == "move"]
+check("26a 소리 → 그 방향으로 천천히 한 번 (SPD > 0)", len(mv) == 1 and mv[0][1][1] == 100.0 and mv[0][1][3] > 0, mv)
+att = [(tt, m, r, tg) for tt, m, r, a, tg in log if tt >= 11.5 and m == "attend"]
+check("26b 그쪽 얼굴을 찾으면 attend (처음 본 사람이라 이유는 arrive 인사)", att and att[0][3] == 7, att[:1])
+check("26c executive 에 voice 알림", any(e[0] == "voice" for e in b.events), b.events[:3])
+
+# 27. 앞사람(팬 0)을 보던 중 뒤에서 부름 (팬 −150) → 앞사람으로 되돌아가지 않음 (4 s 동안)
+world = lambda t: [person(pan=0.0, pid=1, unseen=0.0 if t < 10.2 else 0.3)]
+b, log = run_hear(world, 14, {10.0: -150.0})
+back = [(tt, x[1]) for tt, m, r, a, _ in log if 10.1 <= tt < 14 for x in a if x[0] == "move"]
+check("27 뒤에서 부름 → 4 s 동안 앞사람(0°)으로 안 돌아감", all(abs(pn) > 90 for _, pn in back), back)
+
+# 28. 이미 그쪽을 보는 중 (고개 0°, 소리 +20°) → 안 돌아봄
+b, log = run_hear(lambda t: [], 2.5, {2.0: 20.0})        # 시작 정면 이동 (0°) 뒤 기다리는 중
+mv = [x for tt, m, r, a, _ in log if 2.0 <= tt < 2.1 for x in a if x[0] == "move"]
+check("28 이미 그쪽 (고개 0°, 소리 +20°) → 안 돌아봄", mv == [] and b.reason != "voice", (mv, b.reason))
+
+# 30. 뒤끼리 (11-28 Jasper): 왼쪽 뒤(−150) 를 보다가 오른쪽 뒤(+150) 소리 → 안 돌림 (실제로는 앞을 지나 300°)
+b = lb.Brain(random.Random(1))
+b.pan = -150.0
+check("30a 왼쪽 뒤 보는 중 + 오른쪽 뒤 소리 → 안 돌림", b.hear(10.0, 150.0) == [])
+b.pan = -150.0
+check("30b 왼쪽 뒤 보는 중 + 오른쪽 옆(+90) 소리 → 돌림", len(b.hear(10.0, 90.0)) == 1)
+b = lb.Brain(random.Random(1))
+b.pan = 0.0
+check("30c 정면 보는 중 + 뒤(+170) 소리 → 돌림", len(b.hear(10.0, 170.0)) == 1)
+
+# 30d. 고개 왼쪽 옆 (−100) + 소리 오른쪽 뒤 (+160): 앞을 지나 260° 대신 왼쪽 끝 (−179) 까지 79° 만
+b = lb.Brain(random.Random(1))
+b.pan = -100.0
+a = b.hear(10.0, 160.0)
+check("30d 앞을 지나 빙 돌지 않고 지금 쪽 끝 (−179) 까지만", len(a) == 1 and a[0][1] == -179.0, a)
+b = lb.Brain(random.Random(1))
+b.pan = 100.0
+a = b.hear(10.0, -100.0)
+check("30e 짧은 쪽도 160° 면 (뒤로 가도 멂) 그냥 앞으로 돎", len(a) == 1 and a[0][1] == -100.0, a)
+
+# 31. 천천히 180° 돌아도 (3 s) 도착 뒤 4 s 동안 그쪽 얼굴을 기다림
+world = lambda t: [person(pan=-175.0, pid=5)] if t >= 16.5 else []
+b, log = run_hear(world, 20, {10.0: -175.0})
+att = [(tt, tg) for tt, m, r, a, tg in log if m == "attend"]
+check("31 175° 천천히 (~3 s) → 도착 3.5 s 뒤 얼굴도 찾음", att and att[0][1] == 5, att[:1])
+
+# 32. 돌아보는 중 (서보가 도는 동안) 다른 부름 → 무시, 도착한 뒤엔 들음 (11-28 Jasper)
+b = lb.Brain(random.Random(1))
+b.pan = 0.0
+a1 = b.hear(10.0, 120.0)                                     # 120° / 60°/s = 2 s 동안 도는 중
+a2 = b.hear(11.0, -90.0)
+a3 = b.hear(12.5, -90.0)
+check("32 도는 중 부름 무시, 도착 뒤엔 다시 돌아봄", len(a1) == 1 and a2 == [] and len(a3) == 1, (a1, a2, a3))
+
+# 29. 꾸벅 중 소리 → 무시 (깨우기는 executive)
+b = lb.Brain(random.Random(1))
+b.set_head("doze", 0.0)
+check("29 꾸벅 중 hear → 동작 없음", b.hear(1.0, 90.0) == [])
+
 print(f"\n{sum(results)}/{len(results)} 통과")
 sys.exit(0 if all(results) else 1)

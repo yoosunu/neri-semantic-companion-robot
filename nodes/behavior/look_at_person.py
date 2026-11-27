@@ -6,6 +6,7 @@
   입력  people             scr_interfaces/People (face_perception)
         neri/profile       executive 설정표 — head 칸 (free / doze / sleep) 만 따름 (11-14 사령관 v1)
         odom               바퀴 — 로봇이 움직이는 중엔 "다가옴" 안 셈 (우리가 다가가도 얼굴은 커짐)
+        voice/call         String JSON {"pan", "chip"} (voice_node, 11-27 마이크) → 소리 쪽으로 돌아봄 (look_brain.hear)
   출력  pantilt/cmd        [팬, 틸트, SPD, ACC] → 브리지 v8.5
         pantilt/led        LED 밝기 0~255 (깨어있음 40 / 꾸벅 8 / 잠 0 / 반짝 255)
         neri/event         String JSON {"type", "id"} — 트리거(눈맞춤·다가옴·인사·두리번) 때 executive 에 알림
@@ -47,6 +48,8 @@ class Look(Node):
         self.create_subscription(People, "people", self.on_people, 10)
         self.create_subscription(String, "neri/profile", self.on_profile, 10)
         self.create_subscription(Odometry, "odom", self.on_odom, 10)
+        self.heard = []                                           # voice/call 팬 (다음 tick 에서 처리)
+        self.create_subscription(String, "voice/call", self.on_call, 10)
         self.moving_t = 0.0                                       # 마지막으로 바퀴가 움직인 시각
         self.pub_cmd = self.create_publisher(Float32MultiArray, "pantilt/cmd", 10)
         self.pub_led = self.create_publisher(Float32, "pantilt/led", 10)
@@ -71,6 +74,12 @@ class Look(Node):
         if abs(m.twist.twist.linear.x) > 0.02 or abs(m.twist.twist.angular.z) > 0.05:
             self.moving_t = time.time()
 
+    def on_call(self, m):
+        try:
+            self.heard.append(float(json.loads(m.data)["pan"]))
+        except (ValueError, KeyError, TypeError):
+            pass
+
     def on_profile(self, m):
         try:
             self.prof = json.loads(m.data)
@@ -84,6 +93,11 @@ class Look(Node):
         pr = self.prof
         acts = self.brain.set_head(self.head, now, pr.get("nods", 3), pr.get("wake"), pr.get("stir", 0), pr.get("glance")) \
             + self.brain.tick(now, people, now - self.moving_t < 1.0, now - self.people_t)
+        for pan in self.heard:
+            a = self.brain.hear(now, pan)
+            self.get_logger().info(f"HEAR 팬 {pan:+.0f}° → {'돌아봄' if a else '안 돌아봄 (' + self.brain.mode + ', 고개 ' + format(self.brain.pan, '+.0f') + '°)'}")
+            acts += a
+        self.heard = []
         for name, pid in self.brain.events:                       # 트리거 → executive 에 알림
             self.pub_event.publish(String(data=json.dumps({"type": name, "id": -1 if pid is None else pid})))
             self.get_logger().info(f"EVENT {name} #{pid} → executive")

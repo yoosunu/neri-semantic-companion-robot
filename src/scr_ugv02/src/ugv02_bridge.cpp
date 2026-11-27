@@ -27,6 +27,9 @@
 // v8.2 ESCAPE FORCE (11-10): /whisker/force (Float32, PWM) raises the breakaway limit ONLY while whisker drives and keeps
 //      sending it (0.3 s), never above kForceMax (70). Breakaway only: once the wheel turns, the push drops to the holding
 //      PWM as before → a freed robot does not shoot off. Whisker quiet → normal limits again (Jasper 11-10: 탈출 모듈).
+// v8.8 (11-28): /pantilt/state (Float32MultiArray [pan°, tilt°]) = the servos' MEASURED angles from every T:1001 line
+//      (~20 Hz, only when the board sends "pan"/"tilt"). For "my head is moving now" (voice: own servo noise) from the
+//      real servo, not from guessing travel time out of commands (11-27/28: three guessed mute rules, all wrong).
 // v8.5 (11-12): /pantilt/cmd may carry [pan, tilt, SPD, ACC] — servo's own speed/accel profile (0 = fastest, units per
 //      Waveshare json_cmd.h, not documented). Fastest + 20 Hz small steps looked shaky ("덜덜") → let the servo smooth.
 // v8.7 (11-20): breakaway ramp kPushStep 3 → 6 PWM per tick (60 → 120 PWM/s) — start hesitation with the heavier robot.
@@ -127,6 +130,7 @@ public:
     battery_pub_ = create_publisher<sensor_msgs::msg::BatteryState>("battery_state", 10);
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu", 20);   // v6 (11-06): raw IMU for touch/bump sensing
     motor_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("motor_out", 20);   // v8: what WE told the motors
+    pantilt_state_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("pantilt/state", 20);   // v8.8 measured
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
     // Input (down direction): when a /cmd_vel message arrives, call on_cmd_vel with it.
@@ -492,6 +496,11 @@ private:
       publish_battery(fb);
       publish_imu(fb);
       publish_motor();
+      if (fb.has_pantilt) {                               // v8.8: measured pan/tilt as they come
+        std_msgs::msg::Float32MultiArray pt;
+        pt.data = {static_cast<float>(fb.pan_deg), static_cast<float>(fb.tilt_deg)};
+        pantilt_state_pub_->publish(pt);
+      }
     }
   }
 
@@ -659,6 +668,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr motor_pub_;
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr pantilt_state_pub_;   // v8.8
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr whisker_sub_;
   rclcpp::Time last_whisker_time_{0, 0, RCL_ROS_TIME};
   double push_cap_straight_{40.0}, push_cap_turn_{55.0};   // v8.1 force limit (PWM)
