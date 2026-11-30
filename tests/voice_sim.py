@@ -200,6 +200,38 @@ mc2 = voice.MoveCapsule()
 mc2.cmd(0.0, 3.0, 10.0); mc2.cmd(0.5, 3.2, 10.0)
 check("15d 0.5° 안 같은 목표 다시 → 새로 안 엶 (1 개)", mc2.opened == 1)
 
+# 16. v4 "네리야" 글자 맞추기 (11-29 Pi 받아쓰기 결과 그대로)
+for t, want in [("내리야.", True), ("네리야", True), ("내리아", True), ("내리여", True), ("넬이야", True), ("네리야 이리 와", True),
+                ("내일 이야.", False), ("내일이야.", False), ("내야.", False),              # 11-29: '네리야' 를 이렇게도 받아씀 → 놓침 (실제 말이라 인정하면 안 됨)
+                ("왜?", False), ("아.", False), ("Oh.", False), ("W.", False), ("R.", False),  # 서보 소리를 억지로 받아쓴 것
+                ("그래서 내려야지", False), ("Dadia.", False), ("오늘 날씨 어때", False)]:
+    r = voice.wake_match(t)
+    check(f"16 '{t}' → {'부름' if want else '아님'}", r[0] == want, r)
+for t, want in [("Hey 내리.", True), ("헤이 네리", True), ("Hey, 내리야.", True), ("Hey, Mary.", False), ("Hey 내일.", True),   # 'Hey 내일' 은 실물에 안 나옴 — 한 글자 차이라 인정 (드문 말, '헤이 네리' 잘못 받아쓴 것일 수 있음)
+               
+                ("내일.", False), ("What time is it.", False), ("Come here.", False), ("일리 와.", False), ("지금 몇이야.", False)]:
+    r = voice.wake_match(t)
+    check(f"16b '{t}' → {'부름' if want else '아님'}", r[0] == want, r)
+check("16x 알려진 오탐: '내려야 돼' (앞에서 시작 + 한 글자 차이) → 부름으로 잡힘 — 로그로 지켜볼 것", voice.wake_match("내려야 돼")[0])
+
+# 17. WakeSegments: 덩어리 모으기
+import numpy as _np
+ws = voice.WakeSegments()
+segs, t = [], 0.0
+while t < 3.0:
+    p = 0.99 if 1.0 <= t < 1.6 else 0.02
+    seg = ws.speech(t, p, _np.zeros(512, _np.float32))
+    if abs(round(t * 10) - t * 10) < 0.02:
+        ws.beam(t, 120, False)
+    if seg:
+        segs.append(seg)
+    t = round(t + 0.032, 6)
+check("17a '네리야' 0.6 s → 덩어리 1 개, 소리 = 앞 0.2 s + 말 + 0.3 s", len(segs) == 1 and 1.0 <= len(segs[0]["audio"]) / 16000 <= 1.3, [len(x["audio"]) / 16000 for x in segs])
+check("17b 덩어리 방향 = 그 동안의 자유 빔", segs and segs[0]["dirs"] and all(d == 120 for d in segs[0]["dirs"]), segs and segs[0]["dirs"])
+ws = voice.WakeSegments()
+got = [ws.speech(k * 0.032, 0.99 if 10 <= k < 13 else 0.02, _np.zeros(512, _np.float32)) for k in range(60)]
+check("17c 0.1 s 짧은 소리 → 버림", not any(got))
+
 # R. 실물 기록 다시 돌리기 (11-28 logs/audio/mic_raw.csv, 커밋 안 함 — 없으면 건너뜀). python3 tests/voice_sim.py --real
 #    오른쪽(마이크 쪽)에서 3 번 → 조용히 왼쪽으로 → 3 번. 두 번에 한 번은 상태 확인 없이 읽어 깨진 줄 → focused1 이 0 인 줄은 버림
 #    남은 줄 (0.2 s 간격) 은 두 번씩 넣어 10 Hz 로 맞춤
@@ -295,6 +327,27 @@ if "--real" in sys.argv:
         check("R6b 오른쪽 '네리야' 3 번 → 3 번 다 오른쪽 (+60~+120)", len(right) == 3 and all(60 <= p <= 120 for p in right), right)
         check("R6c 왼쪽 → 왼쪽 (−60~−150)", len(left) == 1 and -150 <= left[0] <= -60, left)
         check("R6d 자동 빔이었으면 오른쪽 3 번 중 2 번이 정면 근처 −6° (= 11-28 '말하면 엉뚱한 곳')", sum(abs(p) < 20 for t, p in au if 35 <= t <= 42) >= 2, au)
+
+        # R7. v4: 같은 기록 + 11-29 Pi 받아쓰기 결과 (언어 auto) 를 덩어리 순서대로 끼워 '네리야' 판정까지
+        texts = {36.2: "내일 이야.", 38.4: "내야.", 40.8: "내리야.", 48.5: "내리야.", 50.6: "내리야."}
+        ws, mc, out, i, k = voice.WakeSegments(), voice.MoveCapsule(), [], 0, 0
+        cmds = [(-3.0, 0), (3.0, 90), (7.0, -90), (11.0, 0), (15.0, 3)]
+        for t, free, auto in B:
+            while k < len(cmds) and cmds[k][0] <= t:
+                mc.cmd(cmds[k][0], cmds[k][1], 10.0); k += 1
+            while i < len(V) and V[i][0] <= t:
+                seg = ws.speech(V[i][0], V[i][1], _np.zeros(512, _np.float32)); i += 1
+                if seg:
+                    key = min(texts, key=lambda x: abs(x - seg["t0"]))
+                    txt = texts[key] if abs(key - seg["t0"]) < 1.0 else "?"
+                    if voice.wake_match(txt)[0] and len(seg["dirs"]) >= 2:
+                        out.append((round(seg["t0"], 1), txt, voice.to_pan(voice.cmed(seg["dirs"]))))
+            ws.beam(t, free, mc.busy(t))
+        print("   v4 부름:", out)
+        check("R7a 서보 구간 (0~18 s) 부름 0", not [x for x in out if x[0] < 18], out)
+        check("R7b '내리야' 로 받아써진 오른쪽 1 번 → 오른쪽, 왼쪽 1 번 → 왼쪽 (기록은 50 s 에서 끝남)",
+              any(60 <= p <= 120 for _, _, p in out) and any(-150 <= p <= -60 for _, _, p in out), out)
+        check("R7c '내일 이야', '내야' 로 받아써진 2 번은 부름 아님 (놓침 — 정직하게 기록)", not [x for x in out if x[1] in ("내일 이야.", "내야.")], out)
 
 print(f"\n{sum(results)}/{len(results)} 통과")
 sys.exit(0 if all(results) else 1)

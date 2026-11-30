@@ -1,6 +1,10 @@
 """voice — 말소리 방향 판단 (11-27, ROS 없음). voice_node 가 씀, tests/voice_sim.py 로 시험.
 
-  ===== v3 (11-28 새벽 4 시) — 지금 쓰는 것: SpeechCalls + MoveCapsule =====
+  ===== v4 (11-29) — 지금 쓰는 것: WakeSegments + wake_match (SenseVoice 받아쓰기는 voice_node) + MoveCapsule =====
+  부름 = "네리야" 라고 받아써진 말소리 덩어리 (자모 비교, ㅐ=ㅔ, 한 글자까지 다름 허용, 앞쪽에서 시작). 방향 = v3 그대로
+  v3 SpeechCalls (아무 말이나 0.25 s = 부름) 는 voice_node mode:=any 로 남김
+
+  ===== v3 (11-28 새벽 4 시) — SpeechCalls + MoveCapsule =====
   11-28 beam_test (로봇 켜짐, 고개 고정, 사람 오른쪽 3 번 → 왼쪽, logs/audio/beam_test.{csv,wav}):
     칩 speech 플래그 = 로봇이 켜져 있으면 부름 4 번 중 3 번 놓침, 서보 소리는 '말소리'
     자동 빔 = 기계 소리에 붙잡힌 집중 빔 (26°, 354°, 50 s 내내 안 움직임) 만 고름 → 말하면 엉뚱한 곳
@@ -151,6 +155,116 @@ class SpeechCalls:
             self.last = (round(self.speech_s, 2), len(self.dirs), m)
             return to_pan(m, self.offset), m
         return None
+
+
+# ===== v4 (11-29): "네리야" — Silero 말소리 덩어리 → SenseVoice 받아쓰기 → 글자 맞추기 =====
+# 11-29 측정 (Pi 5, sherpa-onnx SenseVoice int8 2024-07-17, 스레드 2, beam_test.wav):
+#   1.1 s 소리 → 86 ms. 언어 auto 로 한국어·영어 예제 거의 완벽 (2025-09-09 판은 광둥어 쪽이라 한국어에 한자가 섞임)
+#   '네리야' 5 번 → auto: 내일 이야 / 내야 / 내리야 ×3, ko 고정: 내일이야 / 내리야 ×4 (네·내 는 발음이 같음)
+#   서보 소리 (Silero 가 걸러서 원래 안 옴) → '왜?', '아.', 'Oh.', 'W.' 같은 짧은 헛말 → 맞추기를 엄격하게
+ASR_LANGS = ("ko", "en")             # 받아쓰기로 받는 언어. auto 결과가 이 밖 (zh, yue, ja) 이면 한국어로 다시 (11-29 Jasper: 중국어 빼기)
+#   11-29 실물 (밤, 작은 목소리): auto 가 6 번 다 zh/yue/en — '내啊。' '你莉啊。' 'Hey, 내.' '내려。' → 짧은 말은 언어 판단 단서가 적음
+_CHO = "ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ"
+_JUNG = "ㅏㅐㅑㅒㅓㅔㅕㅖㅗㅘㅙㅚㅛㅜㅝㅞㅟㅠㅡㅢㅣ"
+_JONG = ["", "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ", "ㄼ", "ㄽ", "ㄾ", "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"]
+_SAME = {"ㅐ": "ㅔ", "ㅒ": "ㅖ", "ㅙ": "ㅞ"}     # 발음이 같은 모음 (네=내)
+
+
+def jamo(text):
+    """글자 → 비교용 기호 열 + 각 기호가 몇 번째 음절인지. 한글은 자모 (ㅐ→ㅔ), 영어는 소문자, 나머지는 버림.
+       초성 ㅇ 은 소리는 없지만 남김 = 음절 경계 표시 (빼면 '내일이야' 가 '네리야' 와 한 글자 차이가 됨 — 11-29 시험)"""
+    out, syl = [], []
+    n, latin = 0, False
+    for ch in text:
+        c = ord(ch)
+        if 0xAC00 <= c <= 0xD7A3:
+            c -= 0xAC00
+            cho, jung, jong = _CHO[c // 588], _JUNG[(c % 588) // 28], _JONG[c % 28]
+            for j in [cho, _SAME.get(jung, jung)] + ([jong] if jong else []):
+                out.append(j); syl.append(n)
+            n += 1
+            latin = False
+        elif ch.isascii() and ch.isalpha():
+            out.append(ch.lower()); syl.append(n)
+            latin = True
+        else:
+            if latin:
+                n += 1                   # 영어는 단어 하나 = 한 덩어리 (11-29: 'Hey' 가 3 음절로 세져 '앞쪽' 규칙에 걸림)
+            latin = False
+    return out, syl
+
+
+WAKE_WORDS = ("네리야", "헤이 네리", "hey 네리")   # 11-29: '헤이 네리' → 'Hey 내리.' 로 받아써짐 (한·영 섞임도 인정). '네리' 혼자는 '내일' 이 돼서 안 씀
+
+
+def wake_match(text, words=WAKE_WORDS, max_dist=1, max_start_syl=2):
+    """받아쓴 글자에 깨우는 말이 있나. 자모 단위 편집 거리 (어디서 시작해도 됨) ≤ max_dist 이고,
+       시작이 앞쪽 max_start_syl 음절 안 ('네리야, 이리 와' 처럼 부르는 말은 앞에 옴). → (맞음, 단어, 거리)"""
+    t, syl = jamo(text)
+    best = (False, None, 99)
+    for w in words:
+        p, _ = jamo(w)
+        if not p or not t:
+            continue
+        # 부분 정렬: D[i][j] = p[:i] 를 t 의 어떤 위치에서 시작해 t[:j] 로 끝나게 맞춘 최소 거리, S = 시작 위치
+        prev = [0] * (len(t) + 1)
+        prev_s = list(range(len(t) + 1))
+        for i in range(1, len(p) + 1):
+            cur, cur_s = [i] + [0] * len(t), [0] * (len(t) + 1)
+            for j in range(1, len(t) + 1):
+                cands = [(prev[j - 1] + (p[i - 1] != t[j - 1]), prev_s[j - 1]), (prev[j] + 1, prev_s[j]), (cur[j - 1] + 1, cur_s[j - 1])]
+                cur[j], cur_s[j] = min(cands)
+            prev, prev_s = cur, cur_s
+        for j in range(1, len(t) + 1):
+            st = prev_s[j]
+            start_syl = syl[st] if st < len(syl) else syl[-1]
+            if prev[j] <= max_dist and start_syl < max_start_syl and prev[j] < best[2]:
+                best = (True, w, prev[j])
+    return best
+
+
+class WakeSegments:
+    """Silero 말소리 덩어리를 모아 받아쓰기로 넘김 (11-29). 덩어리 = P_ON 넘는 조각부터 HANG_S 조용할 때까지 (앞 PRE_S 포함)
+       speech(t, p, chunk) → 끝난 덩어리 {"audio", "t0", "t1", "speech_s", "dirs"} 또는 None
+       beam(t, deg, muted) → 지금 덩어리의 방향 (고개 캡슐 밖일 때만)
+       MIN_SPEECH_S 보다 짧은 덩어리는 버림 (헛소리 방지), MAX_S 넘으면 끊어서 넘김"""
+    P_ON, HANG_S, MIN_SPEECH_S, MAX_S, PRE_S, CHUNK_S = 0.5, 0.3, 0.25, 4.0, 0.2, 0.032
+
+    def __init__(self):
+        self.pre = []                  # 덩어리 밖일 때 최근 PRE_S 조각들
+        self.cur = None
+        self.last_speech = -1e9
+        self.segs = 0
+
+    def _finish(self, t):
+        seg, self.cur = self.cur, None
+        if seg["speech_s"] < self.MIN_SPEECH_S - 1e-9:
+            return None
+        import numpy as _np
+        seg["audio"] = _np.concatenate(seg.pop("chunks"))
+        seg["t1"] = t
+        return seg
+
+    def speech(self, t, p, chunk):
+        out = None
+        if p >= self.P_ON:
+            if self.cur is None:
+                self.cur = {"chunks": list(self.pre), "t0": t, "speech_s": 0.0, "dirs": []}
+                self.pre = []
+                self.segs += 1
+            self.last_speech = t
+            self.cur["speech_s"] += self.CHUNK_S
+        if self.cur is not None:
+            self.cur["chunks"].append(chunk)
+            if t - self.last_speech > self.HANG_S or t - self.cur["t0"] > self.MAX_S:
+                out = self._finish(t)
+        else:
+            self.pre = (self.pre + [chunk])[-int(self.PRE_S / self.CHUNK_S + 0.5):]
+        return out
+
+    def beam(self, t, deg, muted=False):
+        if self.cur is not None and t - self.last_speech <= 0.15 and not muted and deg is not None:
+            self.cur["dirs"].append(deg)
 
 
 class HeadCapsule:
