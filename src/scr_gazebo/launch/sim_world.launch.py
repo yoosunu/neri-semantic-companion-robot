@@ -6,13 +6,20 @@ the upstream TurtleBot3 sources. Differences from upstream:
     (OpenGL 2.1 via virgl), see docs/debugging/001-slam-map-quality.md.
   - Spawns models/scr_burger (3-row LiDAR workaround) instead of turtlebot3_burger.
   - Does not depend on the TURTLEBOT3_MODEL environment variable.
+  - ugv02_mode argument (`robot up`, scripts/robot): hides Gazebo's own robot interface from ROS by renaming
+    cmd_vel -> /sim/cmd_vel, odom -> /sim/odom, tf -> /sim/tf. Only scripts/fake_esp32.py talks to them,
+    so the robot moves through our ugv02_bridge, and /odom + odom->base_footprint TF come only from
+    the bridge -- exactly like the real UGV02.
 World, meshes, URDF and bridge config are reused from turtlebot3_gazebo.
 """
 import os
+import tempfile
 
+import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import AppendEnvironmentVariable, DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import (AppendEnvironmentVariable, DeclareLaunchArgument, IncludeLaunchDescription,
+                            OpaqueFunction)
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -40,6 +47,9 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true', description='Start the Gazebo GUI'),
         DeclareLaunchArgument('x_pose', default_value='-2.0'),
         DeclareLaunchArgument('y_pose', default_value='-0.5'),
+        DeclareLaunchArgument('ugv02_mode', default_value='false',
+                              description='true: Gazebo cmd_vel/odom/tf renamed to /sim/*, '
+                                          'robot driven only via ugv02_bridge + fake_esp32'),
     ]
 
     # Resource paths must be set before Gazebo starts.
@@ -92,13 +102,29 @@ def generate_launch_description():
     )
 
     # Same topics as upstream burger (clock, joint_states, odom, tf, cmd_vel[TwistStamped], imu, scan).
-    bridge = Node(
-        package='ros_gz_bridge',
-        executable='parameter_bridge',
-        arguments=['--ros-args', '-p',
-                   'config_file:=' + os.path.join(tb3, 'params', 'turtlebot3_burger_bridge.yaml')],
-        output='screen',
-    )
+    def make_bridge(context):
+        config = os.path.join(tb3, 'params', 'turtlebot3_burger_bridge.yaml')
+        if LaunchConfiguration('ugv02_mode').perform(context).lower() in ('true', '1'):
+            # UGV02 mode: same config, only the ROS names of these entries change.
+            with open(config, 'r') as f:
+                entries = yaml.safe_load(f)
+            renames = {'cmd_vel': '/sim/cmd_vel', 'odom': '/sim/odom', 'tf': '/sim/tf'}
+            for name, new_name in renames.items():
+                hits = [e for e in entries if e.get('ros_topic_name', '').lstrip('/') == name]
+                if len(hits) != 1:
+                    raise RuntimeError(f'expected exactly one "{name}" entry in {config}, found {len(hits)}')
+                hits[0]['ros_topic_name'] = new_name
+            config = os.path.join(tempfile.gettempdir(), 'scr_gz_bridge_ugv02_mode.yaml')
+            with open(config, 'w') as f:
+                yaml.safe_dump(entries, f)
+        return [Node(
+            package='ros_gz_bridge',
+            executable='parameter_bridge',
+            arguments=['--ros-args', '-p', 'config_file:=' + config],
+            output='screen',
+        )]
+
+    bridge = OpaqueFunction(function=make_bridge)
 
     return LaunchDescription(
         declare_args + resource_paths + [gz_server, gz_client, robot_state_publisher, spawn_robot, bridge]
