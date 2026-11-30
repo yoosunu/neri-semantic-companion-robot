@@ -13,7 +13,7 @@
     face_lab.py forget jasper     등록 지우기
     face_lab.py enroll jasper --add stand1 [--min-px 10]   11-26 로봇 시점 추가 등록: 지금 등록에 덧붙임 (옛 등록은 ~/.scr_faces/backup/ 에)
                                   서 있는 얼굴은 로봇에서 15 px 안팎 → --min-px 로 작은 얼굴도 받음. 한 번에 최대 10 장
-    face_lab.py watch --stream    실시간 영상: Mac 브라우저로 http://scr-pi.local:8080 (집 Wi-Fi 안에서만, 시험할 때만 켜기)
+    face_lab.py watch --stream    실시간 영상: Mac 브라우저로 http://<pi-host>.local:8080 (집 Wi-Fi 안에서만, 시험할 때만 켜기)
     face_lab.py watch --stream --det-w 640 --min-px 0   멀리 실험: 검출도 원본 크기로, 작은 얼굴도 인식해 보기
                                   (검출 결과는 ~/face_lab/log.csv 에 계속 쌓임: 얼굴 크기 vs 유사도 그래프용)
     face_lab.py watch --image 사진.png   카메라 없이 사진 한 장으로 (Mac/VM 시험용)
@@ -236,7 +236,7 @@ def serve(port=8080):
 
     srv = ThreadingHTTPServer(("0.0.0.0", port), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"실시간 영상: Mac 브라우저로 http://scr-pi.local:{port}  (끄기 Ctrl+C)")
+    print(f"실시간 영상: Mac 브라우저로 http://<pi-host>.local:{port}  (끄기 Ctrl+C)")
 
     def push(img):
         ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])

@@ -4,7 +4,7 @@
   <name>scr_motion</name>
   <version>0.1.0</version>
   <description>Basic motion nodes for the Semantic Companion Robot (cmd_vel/odom only, works in sim and on the real base).</description>
-  <maintainer email="jasperyoo010@gmail.com">Jasper</maintainer>
+  <maintainer email="yoosunu@users.noreply.github.com">Jasper</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>

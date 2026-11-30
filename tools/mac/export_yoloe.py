@@ -7,7 +7,7 @@
         처음 실행 때 yoloe-26s-seg.pt 와 글자 모델을 models/ 에 받음
   쓰기: python3 tools/mac/export_yoloe.py                → models/yoloe-26s-seg-home.onnx (320)
         python3 tools/mac/export_yoloe.py "trash can" sock …   단어 직접
-  Pi 로: scp models/yoloe-26s-seg-home.onnx jasper@<Pi>:~/models/
+  Pi 로: scp models/yoloe-26s-seg-home.onnx <user>@<Pi>:~/models/
         → glance_node 에서 쓰기: INSPECT_ARGS="-p yoloe_model:=~/models/yoloe-26s-seg-home.onnx"
   YOLO26 (COCO) 도 같은 형식으로 (11-19 기본 = s-seg 320):
         cd models && python3 -c "from ultralytics import YOLO; YOLO('yolo26s-seg.pt').export(format='onnx', imgsz=320, nms=False)"

@@ -17,7 +17,7 @@
 
 ## 1. 증상
 - 첫 부팅: 초록 LED 깜빡임 → 고정(부팅 완료로 보임). 10분 넘게 기다려도 Mac에서 Pi가 안 보임.
-- `ssh jasper@scr-pi.local` 불가 (avahi는 setup_pi.sh가 설치하므로 첫 부팅엔 원래 없음 → 예상된 실패).
+- `ssh <user>@<pi-host>.local` 불가 (avahi는 setup_pi.sh가 설치하므로 첫 부팅엔 원래 없음 → 예상된 실패).
 - Mac 핑 스캔 + `arp -a | grep -iE "2c:cf:67|d8:3a:dd|dc:a6:32|e4:5f:01|28:cd:c1"` → 결과 없음 (여러 번, 재부팅 후에도).
 
 ## 2. 가설과 확인
@@ -65,7 +65,7 @@ cloud-init.log 마지막:  Running module bootcmd ... Running command ['/bin/sh'
   NET=$(ipconfig getifaddr en0 | cut -d. -f1-3)   # 예: 192.168.0
   ( for i in $(seq 1 254); do ping -c1 -t1 $NET.$i >/dev/null 2>&1 & done; wait ); arp -a | grep -iE "98:fe:54|2c:cf:67|d8:3a:dd|dc:a6:32|e4:5f:01|28:cd:c1"
   ```
-  (avahi 설치 후엔 `ssh jasper@scr-pi.local`)
+  (avahi 설치 후엔 `ssh <user>@<pi-host>.local`)
 
 ## 6. 배운 점
 - **찾는 도구가 틀리면 대상이 없는 것처럼 보인다.** 필터를 걸기 전에 필터 없는 원본(`arp -a` 전체)을 먼저 보고, 모르는 기기를 하나씩 지웠어야 했다. 원본에 답이 있었다.

@@ -32,11 +32,11 @@ vertical_count: 3
   angle_min=0.0000 angle_max=6.2800 angle_increment=0.01749 -> implied beams=360
 
 ### reference files copied
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/CMakeLists.txt
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/package.xml
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/_tree.txt
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/CMakeLists.txt
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/package.xml
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/_tree.txt
 
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref:
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref:
 CMakeLists.txt
 launch
 package.xml
@@ -44,7 +44,7 @@ params
 _tree.txt
 urdf
 
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/launch:
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/launch:
 empty_world.launch.py
 __pycache__
 robot_state_publisher.launch.py
@@ -56,13 +56,13 @@ turtlebot3_dqn_stage4.launch.py
 turtlebot3_house.launch.py
 turtlebot3_world.launch.py
 
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/params:
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/params:
 turtlebot3_burger_bridge.yaml
 turtlebot3_burger_cam_bridge.yaml
 turtlebot3_waffle_bridge.yaml
 turtlebot3_waffle_pi_bridge.yaml
 
-/home/jasper/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/urdf:
+/home/<user>/semantic-companion-robot/scripts/experiments/../../logs/tb3_ref/urdf:
 common_properties.urdf
 turtlebot3_burger_cam.urdf
 turtlebot3_burger.urdf

@@ -33,3 +33,8 @@ docs/portfolio.md
 models/
 *.onnx
 *.pt
+
+# 공개 저장소에서 제외 (로컬에는 유지)
+CLAUDE.md
+Claude outputs/
+docs/calibration/maps/room_*

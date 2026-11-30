@@ -1,7 +1,7 @@
 #!/bin/bash
 # [Pi] YOLO(사람 찾기)용 onnxruntime 설치 (한 번만). 시스템 파이썬(ROS rclpy)을 그대로 쓰는 가상환경 ~/yolo_venv.
 #   bash ~/semantic-companion-robot/setup/setup_yolo.sh
-# 모델 파일은 Mac 에서: scp models/*.onnx jasper@<Pi>:models/   (11-12: YOLO11n 입력 320 onnx 10 MB, YuNet 얼굴 0.2 MB)
+# 모델 파일은 Mac 에서: scp models/*.onnx <user>@<Pi>:models/   (11-12: YOLO11n 입력 320 onnx 10 MB, YuNet 얼굴 0.2 MB)
 # 왜 ultralytics(pytorch) 를 안 깔았나: Pi 에선 무겁고 느림. 모델은 미리 onnx 로 바꿔 두고 onnxruntime 으로만 돌림
 set -e
 mkdir -p ~/models

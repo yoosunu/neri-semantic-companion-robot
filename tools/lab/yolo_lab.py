@@ -6,7 +6,7 @@
   가구는 굵은 주황 상자, 나머지는 얇은 회색. 1 s 마다 로그: 무엇이 몇 점으로 보였나.
 
   쓰기 (Pi, 카메라 노드가 켜져 있어야 함 — yolo_lab.sh 가 켜 줌)
-    yolo_lab.py --stream              Mac 브라우저 http://scr-pi.local:8081 (집 Wi-Fi 안에서만, 시험할 때만)
+    yolo_lab.py --stream              Mac 브라우저 http://<pi-host>.local:8081 (집 Wi-Fi 안에서만, 시험할 때만)
     yolo_lab.py --stream --conf 0.15  약한 것도 보기 (기본 0.25)
     yolo_lab.py --model ~/models/yolo26n.onnx   YOLO26 (11-13: 11 보다 CPU 31% 빠름, NMS 없음) — 출력 모양 보고 알아서 처리
     yolo_lab.py --model ~/models/yoloe-26s-seg.onnx --conf 0.05   YOLOE: 단어로 찾기 (doormat rug cable sock power strip bed chair shoe,

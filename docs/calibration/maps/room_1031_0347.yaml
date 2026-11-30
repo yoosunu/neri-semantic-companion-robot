@@ -1,7 +1,0 @@
-image: room_1031_0347.pgm
-mode: trinary
-resolution: 0.050
-origin: [-1.735, -1.048, 0]
-negate: 0
-occupied_thresh: 0.65
-free_thresh: 0.196

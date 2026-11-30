@@ -4,7 +4,7 @@
   <name>scr_description</name>
   <version>0.1.0</version>
   <description>UGV02 robot model (URDF/xacro): base_footprint, base_link, wheels, laser.</description>
-  <maintainer email="jasperyoo010@gmail.com">Jasper</maintainer>
+  <maintainer email="yoosunu@users.noreply.github.com">Jasper</maintainer>
   <license>Apache-2.0</license>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
