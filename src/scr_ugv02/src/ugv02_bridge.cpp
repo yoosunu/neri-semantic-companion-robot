@@ -89,6 +89,8 @@ class Ugv02Bridge : public rclcpp::Node
 public:
   // ===== zone 1: constructor (setup, runs once) =====
   Ugv02Bridge() : Node("ugv02_bridge") {
+
+    // declaring params
     port_ = declare_parameter<std::string>("port", "/tmp/ugv02_bridge");   // real robot: /dev/ttyAMA0
     baud_ = declare_parameter<int>("baud", 115200);
     cmd_timeout_ = declare_parameter<double>("cmd_timeout", 0.5);           // s, dead-man limit
@@ -99,9 +101,13 @@ public:
     // v8.1 (11-06) FORCE LIMIT — "can't crush what it can't detect" (Jasper: a child's hand, a pet's paw). Blocked wheels used
     // to get PWM raised up to 100 by the break-away push (it pushed Jasper's hand). Crawling needs PWM 30 (0.08 m/s), a
     // break-away 35-40, an on-the-spot turn 40-50 → cap there. Too low = can't climb a rug edge → Whisker feels the stall.
+
+    // cap value of driving
     push_cap_straight_ = declare_parameter<double>("push_cap_straight", 40.0);
     push_cap_turn_ = declare_parameter<double>("push_cap_turn", 55.0);
     pulse_turn_pwm_ = declare_parameter<double>("pulse_turn_pwm", 65.0);    // v8.6 (11-19): was constexpr 55 → param
+
+    // exception
     if (drive_mode_ != "pid" && drive_mode_ != "pwm") {
       throw std::runtime_error("drive_mode must be 'pid' or 'pwm'");
     }
@@ -126,6 +132,7 @@ public:
     RCLCPP_INFO(get_logger(), "firmware heartbeat %d ms (auto-stop if bridge goes silent)", heartbeat_ms_);
 
     // Outputs (up direction).
+    // publishers
     odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 10);
     battery_pub_ = create_publisher<sensor_msgs::msg::BatteryState>("battery_state", 10);
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu", 20);   // v6 (11-06): raw IMU for touch/bump sensing
@@ -134,6 +141,7 @@ public:
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
 
     // Input (down direction): when a /cmd_vel message arrives, call on_cmd_vel with it.
+    // subscribers
     cmd_vel_sub_ = create_subscription<geometry_msgs::msg::TwistStamped>(
       "cmd_vel", 10,
       [this](const geometry_msgs::msg::TwistStamped::SharedPtr msg) {on_cmd_vel(msg);});
@@ -195,6 +203,7 @@ private:
   // Every /cmd_vel message → one T:1 JSON line (left/right wheel speed). Also records "a command just arrived" for the dead-man.
   // Why T:1 and not T:13 (forward + turn): only T:1 refreshes the firmware heartbeat (see constructor).
   // The split is the same one the firmware did for T:13: L = x - z*track/2, R = x + z*track/2.
+  // heartbeat section
   void on_cmd_vel(const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
     if (whisker_active()) {return;}   // v8: Whisker is handling a touch → Nav2 waits
     apply_cmd(msg->twist.linear.x, msg->twist.angular.z);
@@ -205,8 +214,11 @@ private:
     pan = std::clamp(pan, -180.0, 180.0);
     tilt = std::clamp(tilt, -30.0, 90.0);
     const rclcpp::Time t = now();
+
+    // exceptions
     if (std::abs(pan - pt_pan_) < 0.5 && std::abs(tilt - pt_tilt_) < 0.5) {return;}
     if (pt_time_.nanoseconds() != 0 && (t - pt_time_).seconds() < 0.05) {return;}
+
     char json[80];
     std::snprintf(json, sizeof(json), "{\"T\":133,\"X\":%.1f,\"Y\":%.1f,\"SPD\":%d,\"ACC\":%d}", pan, tilt,
       static_cast<int>(std::lround(std::max(0.0, spd))), static_cast<int>(std::lround(std::max(0.0, acc))));
@@ -214,6 +226,7 @@ private:
   }
 
   // v8.3: write only the OLED lines that changed. Text kept to printable ASCII without quotes/backslash (JSON-safe), 20 chars.
+  // for display of OLED
   void on_display(const std::string & text) {
     const bool refresh = (now() - oled_time_).seconds() > 5.0;   // 5 s 마다 4줄 다시 (펌웨어가 덮어써도 돌아오게)
     if (refresh) {oled_time_ = now();}
@@ -272,6 +285,8 @@ private:
   // Every 50 ms. If no /cmd_vel for cmd_timeout_ (0.5 s), send a stop command once.
   void on_timer() {
     const double silent = (now() - last_cmd_vel_time_).seconds();
+
+    // exception
     if (!stopped_ && silent > cmd_timeout_) {
       wheel_l_ = Wheel{};
       wheel_r_ = Wheel{};
@@ -415,6 +430,7 @@ private:
       json, x, z, w_, turn_trim_, wheel_l_.rolling, wheel_r_.rolling);
   }
 
+  // 툭툭이
   void tap_step(double x, double z, double dt) {
     // Collect asks during this cycle; at the cycle start, the NEXT tap is decided from the previous cycle's average.
     // Cost: a slow ask starts moving 0.5 s later — fine ("quiet and accurate, need not be fast").
@@ -458,6 +474,7 @@ private:
   // and its fresh integral brakes so hard the wheels kick BACKWARDS (11-03 hang test: −0.19…−0.38 m/s for 0.2 s).
   // After PWM 0 the wheels stop in ~0.1 s at crawl speed; if the heartbeat later switches to the PID, it sees
   // "target 0, speed 0" → output 0 (firmware rule) → no kick.
+  // send stop to every Ts with zero speed
   void send_stop(const char * reason) {
     char json[64];
     if (drive_mode_ == "pwm") {
@@ -465,10 +482,13 @@ private:
     } else {
       std::snprintf(json, sizeof(json), "{\"T\":1,\"L\":0.000,\"R\":0.000}");
     }
+
+    // exception
     if (!serial_.write_line(json)) {
       RCLCPP_ERROR(get_logger(), "failed to write to serial port: %s", serial_.error().c_str());
       return;
     }
+
     stopped_ = true;
     RCLCPP_INFO(get_logger(), "sent stop (%s), %.3f s after last /cmd_vel",
       reason, (now() - last_cmd_vel_time_).seconds());
@@ -485,17 +505,23 @@ private:
     for (const auto & line : lines) {   // = Python "for line in lines" (const: read-only, &: no copy)
       scr_ugv02::Feedback fb;
       // Not a T:1001 line (other message, garbage) → skip it, log at most once per second.
+      // exception: parsing type error
       if (!scr_ugv02::parse_feedback(line, fb)) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "failed to parse feedback: %s", line.c_str());
         continue;
       }
+
       wheel_l_.meas = fb.left;    // v5 PWM control: "is this wheel turning?"
       wheel_r_.meas = fb.right;
+
+      // publishing the feedbacks to ROS topics
       integrate_odom(fb);
       publish_odom();
       publish_battery(fb);
       publish_imu(fb);
       publish_motor();
+
+      // case of pan-tilt
       if (fb.has_pantilt) {                               // v8.8: measured pan/tilt as they come
         std_msgs::msg::Float32MultiArray pt;
         pt.data = {static_cast<float>(fb.pan_deg), static_cast<float>(fb.tilt_deg)};
@@ -511,7 +537,8 @@ private:
   void integrate_odom(const scr_ugv02::Feedback & fb) {
     const rclcpp::Time t = now();
 
-    // First report: nothing to compare with yet → remember time and odometer readings only.
+    // define dt: compare t - dt => time - last_feedback_time_
+    // First report: nothing to compare with yet → remember time and odometer readings only. => init
     if (last_feedback_time_.nanoseconds() == 0) {
       last_feedback_time_ = t;
       last_odl_ = fb.odl_m;
@@ -523,6 +550,7 @@ private:
 
     // ① Start-up gyro bias: the robot stands still for the first kBiasWindow seconds after the bridge starts.
     //    Average gz over that time = what the gyro says when NOT rotating. Until then: no odometry.
+    // gyro has a bias, need to measure and subtract
     if (!bias_ready_) {
       still_sum_ += fb.gz;
       still_count_ += 1;
@@ -539,10 +567,12 @@ private:
     }
 
     // ② ★ Jasper: turn rate in rad/s (+ = counter-clockwise), from the gyro.
+    // use gyro in turining
     w_ = scr_ugv02::gyro_to_rad_s(fb.gz - gyro_bias_);
     yaw_ += w_ * dt;
 
     // ③ ★ Jasper: how far the robot CENTER moved since the previous report, in metres.
+    // use wheel Left & Right in distance
     const double d = (fb.odl_m - last_odl_ + fb.odr_m - last_odr_) / 2.0;   // m
     last_odl_ = fb.odl_m;
     last_odr_ = fb.odr_m;
