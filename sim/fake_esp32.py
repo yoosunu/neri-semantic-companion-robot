@@ -31,6 +31,7 @@ from rclpy.node import Node
 
 WHEEL_LIMIT = 0.5        # m/s per wheel (UGV02 wiki)
 TRACK_WIDTH = 0.160      # m, TB3 burger wheel separation (stand-in for UGV02)
+GYRO_UNITS = 15.65        # 12-07: 진짜 보드 실측 (1 °/s = 15.65, 데이터시트 16.4 아님 — ugv02_protocol.hpp). 예전 16.4 면 시뮬 회전이 4.8 % 부풀었음
 GYRO_BIAS = -15          # raw gz at rest, like the real board (10-31: −14.8 … −15.0)
 FIRMWARE_TIMEOUT = 3.0   # s (UGV02 wiki)
 BATTERY_START = 12.3     # V, full 3S pack
@@ -55,6 +56,7 @@ class FakeEsp32(Node):
         self.meas_w = 0.0
         self.odl = 0.0           # cumulative wheel distance, m (sent as cm)
         self.odr = 0.0
+        self.last_odom_t = None  # 12-07: 바퀴 거리는 Gazebo odom 시각(시뮬 시간)으로 쌓음
         self.battery = BATTERY_START
         self.create_subscription(Odometry, '/sim/odom', self.on_sim_odom, 10)
         self.create_timer(0.02, self.poll_serial)   # 50 Hz
@@ -122,6 +124,14 @@ class FakeEsp32(Node):
     def on_sim_odom(self, msg):
         self.meas_v = msg.twist.twist.linear.x
         self.meas_w = msg.twist.twist.angular.z
+        # 12-07: 바퀴 거리를 여기서 시뮬 시간으로 쌓음. 예전엔 send_feedback 에서 벽시계 dt 로 쌓아서,
+        #   Gazebo 가 실시간보다 느리면(VM 37~63 %) 거리가 1/실시간비율 배로 부풀었음 (회전은 자이로라 멀쩡) → SLAM 지도가 돌아감
+        t = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
+        if self.last_odom_t is not None and 0.0 < t - self.last_odom_t < 1.0:
+            dt = t - self.last_odom_t
+            self.odl += (self.meas_v - self.meas_w * TRACK_WIDTH / 2.0) * dt
+            self.odr += (self.meas_v + self.meas_w * TRACK_WIDTH / 2.0) * dt
+        self.last_odom_t = t
 
     def send_feedback(self):
         now = time.monotonic()
@@ -142,12 +152,10 @@ class FakeEsp32(Node):
         self.battery -= dt * (0.0005 if moving else 0.0001)     # V per second, just for testing
         left = self.meas_v - self.meas_w * TRACK_WIDTH / 2.0
         right = self.meas_v + self.meas_w * TRACK_WIDTH / 2.0
-        # Real UGV02 format (measured 10-29/10-31): odl/odr cumulative cm (int), gz raw (16.4 units = 1 °/s)
+        # Real UGV02 format (measured 10-29/10-31): odl/odr cumulative cm (int), gz raw (GYRO_UNITS = 15.65 units = 1 °/s, 실측)
         # with a bias like the real board (−15) + noise, v in centivolts. Gyro = Gazebo's TRUE turn rate
         # (no slip), wheels = left/right speeds → the sim now has the same "wheels vs gyro" choice as the robot.
-        self.odl += left * dt
-        self.odr += right * dt
-        gz = round(math.degrees(self.meas_w) * 16.4 + GYRO_BIAS + random.gauss(0.0, 2.0))
+        gz = round(math.degrees(self.meas_w) * GYRO_UNITS + GYRO_BIAS + random.gauss(0.0, 2.0))
         line = json.dumps({'T': 1001, 'L': round(left, 4), 'R': round(right, 4),
                            'ax': 0, 'ay': 0, 'az': 8500, 'gx': 0, 'gy': 0, 'gz': gz,
                            'odl': round(self.odl * 100), 'odr': round(self.odr * 100),

@@ -38,3 +38,5 @@ models/
 CLAUDE.md
 Claude outputs/
 docs/calibration/maps/room_*
+# 12-07 집 지도로 만든 Gazebo 월드 (집 구조 = 집 지도와 같은 취급)
+sim/worlds/

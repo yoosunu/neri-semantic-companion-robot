@@ -3,6 +3,7 @@
 #
 #   ./sim/robot_nav.sh [맵 이름]   저장된 지도 + AMCL 위치추정 (기본 맵: tb3_world_cartographer)
 #   ./sim/robot_nav.sh --slam      지도 없이 시작, SLAM Toolbox가 그리는 지도 위에서 주행
+#   --neri 를 더 붙이면 (12-07, WORLD= 로 띄울 때 sim/robot 이 붙임) 맨 위에 config/nav2_sim_neri.yaml (실물 NERI × 2배 속도)
 #
 # 설정 = 원본 + 내 설정값 파일(있으면 덮어씀):
 #   Nav2: config/nav2_burger_sim.yaml (+ SLAM 모드면 config/nav2_slam_mode.yaml) + config/my_nav2.yaml
@@ -12,6 +13,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/env.sh"
 LOG="$REPO/logs/nav_launch_$(date +%Y%m%d_%H%M%S).txt"
+NERI=0; ARGS=()                     # --neri 는 빼고 나머지 인자는 그대로 ($1 = --slam 또는 맵 이름)
+for a in "$@"; do if [ "$a" = "--neri" ]; then NERI=1; else ARGS+=("$a"); fi; done
+set -- "${ARGS[@]}"
 echo "launch log: $LOG"
 
 merge() {  # merge <원본> <내 파일> <결과> : 결과 경로를 stdout 마지막 줄로
@@ -29,6 +33,10 @@ if [ "$1" = "--slam" ]; then   # SLAM 모드 전용 차이(config/nav2_slam_mode
   NAV_BASE="$(merge "$NAV_BASE" "$REPO/config/nav2_slam_mode.yaml" "$REPO/logs/nav2_params_slam_base.yaml")" || exit 1
 fi
 NAV_PARAMS="$(merge "$NAV_BASE" "$REPO/config/my_nav2.yaml" "$REPO/logs/nav2_params_effective.yaml")" || exit 1
+if [ "$NERI" = 1 ]; then
+  NAV_PARAMS="$(merge "$NAV_PARAMS" "$REPO/config/nav2_sim_neri.yaml" "$REPO/logs/nav2_params_neri.yaml")" || exit 1
+  echo "[설정] 실물 NERI 흉내 (2배 속도): config/nav2_sim_neri.yaml" | tee -a "$LOG"
+fi
 
 if [ "$1" = "--slam" ]; then
   ros2 pkg prefix slam_toolbox >/dev/null 2>&1 || { echo "slam_toolbox 없음 → sudo apt install ros-jazzy-slam-toolbox"; exit 1; }

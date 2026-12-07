@@ -53,8 +53,9 @@ layer() {  # layer <창 이름> <명령> : 창을 만들고 명령을 "입력"�
 }
 
 # Nav2는 /odom 이 실제로 나올 때 켠다 (토픽 이름만 있고 데이터가 없으면 Nav2가 TF를 못 받아 멈춤)
-nav_cmd() {  # nav_cmd <모드: map|slam>
+nav_cmd() {  # nav_cmd <모드: map|slam> [--neri]
     local arg=""; [ "$1" = "slam" ] && arg="--slam"
+    [ -n "$2" ] && arg="$arg $2"     # 12-07: WORLD= 로 띄우면 --neri (실물 NERI 흉내 설정)
     echo "echo '/odom 기다리는 중 (브리지·esp32 확인: Ctrl+b 3, 2)...'; until timeout 3 ros2 topic echo --once /odom >/dev/null 2>&1; do sleep 1; done; bash sim/robot_nav.sh $arg"
 }
 mode() { tmux show-environment -t "$S" ROBOT_MODE 2>/dev/null | cut -d= -f2; }   # 지금 켜진 모드: map | slam
@@ -65,16 +66,26 @@ cmd_up() {  # cmd_up [slam]
         if [ "$(mode)" != "$m" ]; then echo "이미 '$(mode)' 모드로 켜져 있어요. 모드를 바꾸려면 robot down 후 다시"; exit 1; fi
         echo "이미 켜져 있어요 → 화면으로 이동"; goto_session; exit 0
     fi
+    if pgrep -f "gz sim" >/dev/null; then   # 12-07: 옛 Gazebo 가 남아 있으면 로봇이 그쪽 월드에 생김
+        echo "이전 Gazebo 서버가 아직 돌고 있어요 (pgrep -af 'gz sim'). robot down 한 번 더 → 다시 robot up"; exit 1
+    fi
     command -v socat >/dev/null || { echo "socat 없음: sudo apt install socat"; exit 1; }
     python3 -c "import serial" 2>/dev/null || { echo "pyserial 없음: sudo apt install python3-serial"; exit 1; }
     # 층마다 창 하나. 한 층만 재시작: 그 창에서 Ctrl+C → ↑ → Enter
-    layer world  "ros2 launch scr_gazebo sim_world.launch.py ugv02_mode:=true gui:=${GUI:-true}"
+    # 12-07: WORLD=<이름 또는 경로> 면 우리 집 지도로 만든 월드 (tools/sim/map2world.py → sim/worlds/<이름>.sdf), 로봇은 (X, Y) 기본 (0, 0)
+    local wargs=""
+    if [ -n "$WORLD" ]; then
+        local wf="$WORLD"; [ -f "$wf" ] || wf="$REPO/sim/worlds/$WORLD.sdf"
+        [ -f "$wf" ] || { echo "월드 없음: $WORLD (python3 tools/sim/map2world.py <지도.yaml> 로 먼저 만들기)"; exit 1; }
+        wargs="world:=$wf x_pose:=${X:-0.0} y_pose:=${Y:-0.0}"
+    fi
+    layer world  "ros2 launch scr_gazebo sim_world.launch.py ugv02_mode:=true gui:=${GUI:-true} $wargs"
     layer serial "socat -d -d pty,raw,echo=0,link=/tmp/ugv02_bridge pty,raw,echo=0,link=/tmp/ugv02_esp32"
     layer esp32  "until [ -e /tmp/ugv02_esp32 ]; do sleep 0.2; done; python3 sim/fake_esp32.py --port /tmp/ugv02_esp32"
     # 브리지는 가짜 ESP32가 포트를 연 뒤에 켠다: 브리지가 처음 보내는 "피드백 켜" 명령(T:131)이
     # 포트를 열기 전에 도착하면 버려져서 /odom·TF가 영영 안 나옴 (10-22에 겪음)
     layer bridge "until ros2 node list 2>/dev/null | grep -q fake_esp32; do sleep 0.5; done; sleep 1; ros2 run scr_ugv02 ugv02_bridge --ros-args -p use_sim_time:=true"
-    layer nav2   "$(nav_cmd $m)"
+    layer nav2   "$(nav_cmd $m ${WORLD:+--neri})"
     tmux set-environment -t "$S" ROBOT_MODE "$m"
     layer cmd    "clear; bash sim/robot"
     tmux select-window -t "$S:cmd"
@@ -88,10 +99,24 @@ stop_all() {  # 명령 → Nav2 → 브리지(정지 명령 보냄) → 나머�
     for w in esp32 serial world; do tmux send-keys -t "$S:$w" C-c 2>/dev/null; done
     sleep 3
     tmux kill-session -t "$S" 2>/dev/null
+    # 12-07: Ctrl+C 로 ros2 launch 가 꺼져도 Gazebo 서버(gz sim)가 혼자 남는 일 → 다음 robot up 의 로봇이 옛 월드에 생김
+    if pgrep -f "gz sim" >/dev/null; then
+        pkill -f "gz sim"; sleep 2
+        pgrep -f "gz sim" >/dev/null && pkill -9 -f "gz sim"
+        echo "남아 있던 Gazebo 서버 정리함"
+    fi
 }
 
 cmd_down() {
-    running || { echo "이미 꺼져 있어요"; exit 0; }
+    if ! running; then                     # 12-07: 화면(tmux)은 꺼졌는데 Gazebo 서버만 남은 경우도 정리
+        if pgrep -f "gz sim" >/dev/null; then
+            pkill -f "gz sim"; sleep 2; pgrep -f "gz sim" >/dev/null && pkill -9 -f "gz sim"
+            echo "화면은 꺼져 있었고, 남아 있던 Gazebo 서버만 정리함"
+        else
+            echo "이미 꺼져 있어요"
+        fi
+        exit 0
+    fi
     if [ -n "$TMUX" ] && [ "$(tmux display-message -p '#S')" = "$S" ]; then
         # 시뮬 화면 안에서 쳤을 때: 이 창도 같이 꺼지므로 tmux에게 맡긴다
         tmux run-shell -b "bash '$SCRIPT_DIR/robot' _stop"
