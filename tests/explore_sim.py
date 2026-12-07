@@ -9,14 +9,14 @@ _time.time = lambda: T[0]
 def mod(n, **kw):
     m = types.ModuleType(n); m.__dict__.update(kw); sys.modules[n] = m; return m
 class Node:
-    def __init__(s, n): s.logs = []
+    def __init__(s, n, **k): s.logs = []
     def create_subscription(s, *a, **k): pass
     def create_publisher(s, *a, **k): return types.SimpleNamespace(publish=lambda m: None)
     def create_timer(s, *a): pass
     def get_logger(s):
         L = s.logs; f = lambda x: L.append(x)
         return types.SimpleNamespace(info=f, warn=f, error=f)
-    def get_clock(s): return types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: None))
+    def get_clock(s): return types.SimpleNamespace(now=lambda: types.SimpleNamespace(to_msg=lambda: None, nanoseconds=int(T[0] * 1e9)))   # 12-07: 탐색기가 노드 시계를 씀
 class M:
     DELETEALL = ADD = POINTS = SPHERE = TEXT_VIEW_FACING = 0
     def __init__(s, *a, **k):
@@ -55,6 +55,8 @@ mod("rclpy"); mod("rclpy.node", Node=Node); mod("rclpy.action", ActionClient=AC)
 mod("rclpy.qos", DurabilityPolicy=types.SimpleNamespace(TRANSIENT_LOCAL=0), QoSProfile=lambda **k: None,
     ReliabilityPolicy=types.SimpleNamespace(RELIABLE=0))
 mod("rclpy.signals", SignalHandlerOptions=types.SimpleNamespace(NO=0))
+mod("rclpy.parameter", Parameter=types.SimpleNamespace(Type=types.SimpleNamespace(BOOL=0)))   # 12-07 --sim
+mod("rclpy.utilities", remove_ros_args=lambda a: a)
 mod("nav2_msgs"); mod("nav2_msgs.action", NavigateToPose=types.SimpleNamespace(Goal=M), ComputePathToPose=types.SimpleNamespace(Goal=M),
     Spin=types.SimpleNamespace(Goal=M))
 class TW:

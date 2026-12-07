@@ -40,6 +40,7 @@ import functools
 import json
 import math
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -54,8 +55,10 @@ from nav2_msgs.action import ComputePathToPose, NavigateToPose, Spin
 from nav_msgs.msg import OccupancyGrid, Odometry
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
+from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import ColorRGBA, Empty, String
 from visualization_msgs.msg import Marker, MarkerArray
@@ -106,6 +109,7 @@ SURVEY_PANS_TURN = (-60, 0, 60)   # 11-25 돌면서 하는 둘러보기는 3 자
 FURN_PAD = 0.05          # m, 도형 둘레 여유
 
 
+# in polygon of furniture or not
 def in_poly(poly, x, y, pad=0.0):
     """볼록 다각형 안 (pad 만큼 넓게: 중심에서 바깥으로 민 꼭짓점)"""
     P = np.asarray(poly, float)
@@ -210,40 +214,52 @@ def safe(fn):
 
 
 class Explorer(Node):
-    def __init__(self, name):
-        super().__init__("scr_explore")
+    def __init__(self, name, sim=False, init_look=None):
+        # 12-07 sim=True: 시뮬 시계(/clock)를 따름. Gazebo 가 실시간보다 느리게 돌아도(VM 63 %) 15 s 멈칫 같은 판단이 맞게
+        super().__init__("scr_explore", parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)] if sim else [])
         self.name = name
+        self.clock_ready = not sim               # 시뮬: /clock 첫 값이 오기 전엔 시계 = 0 → 그때 시작 시각들을 다시 잡음
         self.grid = None                         # OccupancyGrid (SLAM 지도 — 저장용)
         self.cmap = None                         # 전역 비용지도 (경계·관찰점은 이걸로: 팽창·Whisker 표시 포함)
-        self.whisker = []                        # [(x, y)] Whisker 표시
-        self.gave_up = []                        # [{"x","y","reason"}]
-        self.viewed = []                         # 1단계: 관찰점에서 본 경계 (x, y)
-        self.approached = []                     # 2단계: 경계 옆 싼 칸까지 갔거나 Nav2 가 멈칫한 경계 (x, y) → 다음은 더듬기
-        self.reached = []                        # 3단계: 더듬기까지 해 본 경계 (x, y)
+
+        self.whisker = []                        # [(x, y)] Whisker 표시 # list of locations detected with whisker
+        self.gave_up = []                        # [{"x","y","reason"}] # list where gave up
+
+        self.viewed = []                         # 1단계: 관찰점에서 본 경계 (x, y) # step 1: frontiers seen from view points
+        self.approached = []                     # 2단계: 경계 옆 싼 칸까지 갔거나 Nav2 가 멈칫한 경계 (x, y) → 다음은 더듬기 # step 2: nav2 failed to approach the frontier
+        self.reached = []                        # 3단계: 더듬기까지 해 본 경계 (x, y) # step 3: crawling and probing
+
         self.probe = None                        # 더듬기 중: {"x","y","t0","start","contacts","going","quiet_until","hold"}
         self.wstate = "drive"                    # Whisker 상태 (drive 일 때만 더듬기 명령을 냄)
         self.wstate_t = 0.0                      # Whisker 상태가 바뀐 시각
         self.paused = None                       # Whisker 가 맡는 동안 쉬는 목표 (끝나면 다시 보냄)
+
         self.home_h, self.home_paused = None, False
         self.owner = "none"                      # 바퀴 주인: none / nav2 / crawl / whisker (11-10)
+
         self.fails = []                          # Nav2·플래너 "길 없음"이 난 로봇 자리 [(t, x, y, 경계 x, 경계 y)]
         self.escapes = []                        # 탈출 요청한 자리 [(t, x, y)]
         # 11-08: 예전엔 관찰점 도착도 reached 에 넣어 "가 봤다"로 기억 → 통로에 들어가 보지도 않고 unseen (11시)
+
         self.frontiers = []                      # 마지막으로 찾은 [{"x","y","size","cells":[(x,y)]}]
         self.goal = None                         # {"x","y","t0","best","best_t","contacts","handle"}
-        self.phase = "init" if INIT_LOOK else "explore"   # (init →) explore → home → done
+
+        self.phase = "init" if (INIT_LOOK if init_look is None else init_look) else "explore"   # (init →) explore → home → done
         self.init = {"st": "check"}              # 11-25 시작 전 초기화 상태
+
         self.survey_sid = 0
         self.odom_hist = collections.deque(maxlen=20 * 180)
         self.map_fix = None
-        self.moved = {"p": None, "t": time.time(), "sent": False}
-        self.t0 = time.time()
+        self.moved = {"p": None, "t": self.clock(), "sent": False}
+        self.t0 = self.clock()
         self.errors = 0
         self.settle_until = 0.0
+
         self.no_view = {}                        # (x, y) 경계 → 처음 "갈 자리 없음" 본 시각 (보류)
         self.idle_t = None                       # 갈 데가 보류 경계뿐인 상태가 시작된 시각
-        self.last_status = time.time()
+        self.last_status = self.clock()
 
+        # subscriptions
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         self.create_subscription(OccupancyGrid, "map", lambda m: setattr(self, "grid", m), latched)
         self.create_subscription(OccupancyGrid, "global_costmap/costmap", lambda m: setattr(self, "cmap", m), latched)
@@ -251,13 +267,17 @@ class Explorer(Node):
         self.create_subscription(String, "sense", self.on_sense, 10)
         self.create_subscription(Odometry, "odom", self.on_odom, 20)
         self.create_subscription(String, "whisker/state", self.on_wstate, 10)
+
         # 더듬기만 /cmd_vel 에 직접 냄 (Nav2 는 그동안 목표 없음). Whisker 가 반응하면 브리지가 /whisker/cmd_vel 을 우선 따름 → 노드끼리 안 깨짐
-        self.cmd_pub = self.create_publisher(TwistStamped, "cmd_vel", 10)
-        self.escape_pub = self.create_publisher(Empty, "whisker/escape", 1)   # 11-10 끼었음 → Whisker 탈출 모듈
+        # publishers
+        self.cmd_pub = self.create_publisher(TwistStamped, "cmd_vel", 10) # cmd_vel
+        self.escape_pub = self.create_publisher(Empty, "whisker/escape", 1)   # 11-10 끼었음 → escape module of Whisker
+
+        # section for pantilt, gonna be updated with action. For now just a mimic with two topics.
         self.create_timer(0.1, self.probe_tick)
         for t in ("pose", "amcl_pose"):
             self.create_subscription(PoseWithCovarianceStamped, t, self.on_map_pose, 10)
-        self.marker_pub = self.create_publisher(MarkerArray, "scr_explore/markers", 1)
+        self.marker_pub = self.create_publisher(MarkerArray, "scr_explore/markers", 1) # for RViz
         self.survey_pub = self.create_publisher(String, "semantic/survey", 10)          # 11-25 둘러보기 요청 (glance_node)
         self.create_subscription(String, "semantic/survey_done", self.on_survey_done, 10)
         self.furniture = []                      # [{"name", "corners"}] map
@@ -270,12 +290,18 @@ class Explorer(Node):
         self.create_timer(1.0, self.step)
         self.say("시작 — Nav2 기다리는 중")
 
+    # owner of the wheels (nav2 / crawl / whisker)
+    def clock(self):
+        """지금 시각 (s). 실물 = 벽시계, --sim = 시뮬 시계 (12-07: 벽시계 time.time 대신)"""
+        return self.get_clock().now().nanoseconds * 1e-9
+
     def set_owner(self, who, why):
         if who != self.owner:
             self.say(f"바퀴 주인: {self.owner} → {who} ({why})")
             self.owner = who
             self.publish_state()
-
+            
+    # for printing on OLED (short English, OLED may not support Korean)
     def doing(self):
         """지금 하는 일 (짧은 영어 — OLED 는 한글이 안 될 수 있음)"""
         if self.phase in ("home", "done"):
@@ -286,7 +312,7 @@ class Explorer(Node):
             return "VIEW" if self.goal["stage"] == 1 else "EDGE"
         if self.paused:
             return "WAIT"
-        if time.time() < self.settle_until:
+        if self.clock() < self.settle_until:
             return "LOOK"
         return "THINK"
 
@@ -294,7 +320,7 @@ class Explorer(Node):
         """/robot/state: 목적(mode) · 바퀴 주인(owner) · 하는 일(doing) · 남은 경계 · 포기 수"""
         self.state_pub.publish(String(data=json.dumps({"mode": "explore", "phase": self.phase, "owner": self.owner,
                                                        "doing": self.doing(), "open": self.n_open, "gave_up": len(self.gave_up),
-                                                       "t": round(time.time() - self.t0)})))
+                                                       "t": round(self.clock() - self.t0)})))
 
     def say(self, text, warn=False):
         if warn:                       # 같은 줄에서 info/warn 을 바꿔 쓰면 rclpy 가 ValueError (11-07 02:07)
@@ -327,7 +353,7 @@ class Explorer(Node):
         o = (st.sec + st.nanosec * 1e-9, pp.position.x, pp.position.y, yaw_of(pp.orientation))
         self.odom_hist.append(o)
         if self.moved["p"] is None or math.hypot(o[1] - self.moved["p"][0], o[2] - self.moved["p"][1]) > STUCK_M:
-            self.moved.update(p=(o[1], o[2]), t=time.time(), sent=False)
+            self.moved.update(p=(o[1], o[2]), t=self.clock(), sent=False)
 
     @safe
     def on_wstate(self, m):
@@ -336,7 +362,7 @@ class Explorer(Node):
         except ValueError:
             return
         if st != self.wstate:
-            self.wstate, self.wstate_t = st, time.time()
+            self.wstate, self.wstate_t = st, self.clock()
         if st in WHISKER_BUSY:
             self.set_owner("whisker", st)
         elif self.owner == "whisker":
@@ -351,7 +377,7 @@ class Explorer(Node):
                 self.home_h.cancel_goal_async()
 
     def whisker_free(self):
-        return self.wstate not in WHISKER_BUSY and time.time() - self.wstate_t >= 1.0
+        return self.wstate not in WHISKER_BUSY and self.clock() - self.wstate_t >= 1.0
 
     def on_map_pose(self, m):
         st, pp = m.header.stamp, m.pose.pose
@@ -391,7 +417,7 @@ class Explorer(Node):
             return []
         w, h, res = g.info.width, g.info.height, g.info.resolution
         ox, oy = g.info.origin.position.x, g.info.origin.position.y
-        a = np.array(g.data, dtype=np.int16).reshape(h, w)            # SLAM 지도
+        a = np.array(g.data, dtype=np.int16).reshape(h, w)            # SLAM 지도 # ros가 216개 짜리 줄을 보내고 구부려서(reshape) 지도를 만듦.
         # 비용지도를 SLAM 지도 칸에 맞춰 옮김 (해상도·원점이 달라도: 칸 중심 좌표로 찾아봄). 비용지도 밖 = 모름(-1)
         cw, ch, cres = cm.info.width, cm.info.height, cm.info.resolution
         cox, coy = cm.info.origin.position.x, cm.info.origin.position.y
@@ -503,25 +529,40 @@ class Explorer(Node):
         self.say(f"포기 ({reason}{', ' + why if why else ''}) @({x:.2f}, {y:.2f}) — 지금까지 포기 {len(self.gave_up)}곳", warn=True)
 
     # ------------------------------------------------------------------ 한 걸음 (1 s 마다)
+    # timer
     @safe
     def step(self):
+
+        # 시뮬: /clock 이 처음 들어온 순간 시작 시각들을 다시 잡음 (그 전엔 시계 = 0)
+        if not self.clock_ready:
+            if self.clock() <= 0:
+                return
+            t = self.clock()
+            self.t0 = self.last_status = t
+            self.moved["t"] = t
+            self.clock_ready = True
+
+        # done
         if self.phase == "done":
             return
         waiting = [w for w, ok in (("Nav2", self.nav.server_is_ready()), ("지도", self.grid is not None),
                                    ("비용지도", self.cmap is not None),
                                    ("odom", self.robot() is not None)) if not ok]
         if waiting:
-            if int(time.time() - self.t0) % 5 == 0:
+            if int(self.clock() - self.t0) % 5 == 0:
                 self.say("기다리는 중: " + ", ".join(waiting))
             return
         rx, ry = self.robot()
-        now = time.time()
+        now = self.clock()
+
+        # execption: STUCK
         if not self.moved["sent"] and now - self.moved["t"] > STUCK_S and self.phase != "done":
             self.moved["sent"] = True
             self.say(f"{STUCK_S / 60:.0f}분 동안 제자리 — 멈춘 것 같음", warn=True)
             threading.Thread(target=ntfy, args=("robot: explore STUCK?", f"{STUCK_S / 60:.0f}분 동안 10 cm 도 못 움직임. RViz 확인", True),
                              daemon=True).start()
 
+        # init
         if self.phase == "init":
             self.init_step(now, rx, ry)
             return
@@ -533,6 +574,7 @@ class Explorer(Node):
                 continue
             if f.get("cells") and self.furniture and sum(
                     any(in_poly(F["corners"], x, y, FURN_PAD) for F in self.furniture) for x, y in f["cells"]) * 2 >= len(f["cells"]):
+                # case of under the furnitures
                 self.give_up(f["x"], f["y"], "furniture")     # 가구 도형 안 (침대 밑 등) → 볼 수도 갈 수도 없음
                 given.append((f["x"], f["y"]))
                 continue
@@ -688,7 +730,7 @@ class Explorer(Node):
 
     def start_survey(self, why, pans=SURVEY_PANS):
         self.survey_sid += 1
-        self.init.update(sid=self.survey_sid, t=time.time(), done=False)
+        self.init.update(sid=self.survey_sid, t=self.clock(), done=False)
         self.survey_pub.publish(String(data=json.dumps({"sid": self.survey_sid, "pans": list(pans), "tilt": SURVEY_TILT})))
         self.say(f"초기화: 둘러보기 {self.survey_sid} ({why})")
 
@@ -709,7 +751,7 @@ class Explorer(Node):
         ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
         goal = NavigateToPose.Goal()
         goal.pose = ps
-        self.init.update(nav=None, t=time.time())
+        self.init.update(nav=None, t=self.clock())
         self.set_owner("nav2", why)
         s = self.init
 
@@ -726,7 +768,7 @@ class Explorer(Node):
         """제자리 돌기 = Nav2 Spin (behavior_server, 0.15~0.25 rad/s — 브리지 톡톡 문턱 0.13 위라 이어서 돎)"""
         goal = Spin.Goal()
         goal.target_yaw = float(yaw)
-        self.init.update(nav=None, t=time.time())
+        self.init.update(nav=None, t=self.clock())
         self.set_owner("nav2", why)
         s = self.init
 
@@ -815,8 +857,8 @@ class Explorer(Node):
         goal = NavigateToPose.Goal()
         goal.pose = ps
         if not home:
-            self.goal = {"x": x, "y": y, "vx": vx, "vy": vy, "stage": stage, "t0": time.time(), "best": math.hypot(vx - rx, vy - ry),
-                         "best_t": time.time(), "contacts": contacts, "handle": None, "cancel_reason": None,
+            self.goal = {"x": x, "y": y, "vx": vx, "vy": vy, "stage": stage, "t0": self.clock(), "best": math.hypot(vx - rx, vy - ry),
+                         "best_t": self.clock(), "contacts": contacts, "handle": None, "cancel_reason": None,
                          "rem": -1.0, "rem_best": None, "crawled": crawled}
             self.say(f"목표 경계 ({x:.2f}, {y:.2f}) ← {'관찰점' if stage == 1 else '직접'} ({vx:.2f}, {vy:.2f}) — 거리 {math.hypot(vx - rx, vy - ry):.2f} m")
         g = None if home else self.goal
@@ -833,7 +875,7 @@ class Explorer(Node):
             return                                   # 아직 길이 없음
         g["rem"] = d
         if g["rem_best"] is None or d < g["rem_best"] - PROGRESS_M:
-            g["rem_best"], g["best_t"] = d, time.time()
+            g["rem_best"], g["best_t"] = d, self.clock()
 
     @safe
     def on_accepted(self, fut, home, g):
@@ -857,7 +899,7 @@ class Explorer(Node):
         g = self.goal
         if not g or g.get("cancel_t"):
             return                                   # 이미 취소 보냄 (매초 다시 보내지 않음)
-        g["cancel_reason"], g["cancel_t"] = reason or "replan", time.time()
+        g["cancel_reason"], g["cancel_t"] = reason or "replan", self.clock()
         self.say(f"목표 취소 ({g['cancel_reason']}) — Nav2 답 기다림")
         if g["handle"]:
             g["handle"].cancel_goal_async()
@@ -884,13 +926,13 @@ class Explorer(Node):
             return
         if g.get("cancel_reason") == "near":
             self.viewed.append((g["x"], g["y"]))                # 관찰점 바로 앞 = 거기서 본 것과 같음 → 지도 기다렸다 다음 단계
-            self.settle_until = time.time() + SETTLE_S
+            self.settle_until = self.clock() + SETTLE_S
             self.say(f"관찰점 앞에서 봄 (경계 {g['x']:.2f}, {g['y']:.2f}) — 지도 갱신 {SETTLE_S:.0f}초 기다림")
         elif g.get("cancel_reason") == "stall":
             self.approached.append((g["x"], g["y"]))            # 포기 아님 → 다음 걸음에서 더듬기
         elif status == 4:
             (self.approached if g.get("stage") == 2 else self.viewed).append((g["x"], g["y"]))
-            self.settle_until = time.time() + SETTLE_S
+            self.settle_until = self.clock() + SETTLE_S
             where = "경계 옆" if g.get("stage") == 2 else "관찰점"
             self.say(f"{where} 도착 (경계 {g['x']:.2f}, {g['y']:.2f}) — 지도 갱신 {SETTLE_S:.0f}초 기다림")
         elif g.get("cancel_reason") and g["cancel_reason"] != "replan":
@@ -908,7 +950,7 @@ class Explorer(Node):
         if not pose:
             return False
         rx, ry = pose
-        now = time.time()
+        now = self.clock()
         self.fails = [f for f in self.fails if now - f[0] < WEDGE_S]
         here = [f for f in self.fails if math.hypot(f[1] - rx, f[2] - ry) < WEDGE_R]
         self.fails.append((now, rx, ry, fx, fy))
@@ -942,7 +984,7 @@ class Explorer(Node):
 
     def start_takeover(self, g):
         """Nav2 가 얼었음 → 같은 목표(관찰점·경계 옆 칸)로 플래너 길을 받아 우리가 기어감 (11-10)"""
-        now = time.time()
+        now = self.clock()
         self.probe = {"x": g["x"], "y": g["y"], "tx": g["vx"], "ty": g["vy"], "mode": "takeover", "stage": g["stage"],
                       "t0": now, "contacts": g["contacts"], "going": False, "quiet_until": now + PROBE_QUIET,
                       "hold": 0.0, "path": None, "planning": False, "gen": 0, "i": 0, "limit": PROBE_S}
@@ -950,7 +992,7 @@ class Explorer(Node):
 
     # ------------------------------------------------------------------ 더듬기 (3단계)
     def start_probe(self, f):
-        now = time.time()
+        now = self.clock()
         self.probe = {"x": f["x"], "y": f["y"], "t0": now, "contacts": 0, "going": False, "quiet_until": now + PROBE_QUIET,
                       "hold": 0.0, "path": None, "planning": False, "gen": 0, "i": 0, "limit": PROBE_S, "mode": "probe"}
         self.set_owner("crawl", "더듬기")
@@ -999,7 +1041,7 @@ class Explorer(Node):
             self.say(f"crawl 길이 돌 수 없는 좁은 곳을 지남 (비용 {worst} ≥ {ROTATE_COST}) → 안 들어감")
             return self.end_probe("narrow")
         p["path"], p["i"] = pts, 0
-        p["limit"] = max(p["limit"], time.time() - p["t0"] + PROBE_S + length / 0.05)
+        p["limit"] = max(p["limit"], self.clock() - p["t0"] + PROBE_S + length / 0.05)
         self.say(f"더듬기 길 받음: {length:.2f} m, 점 {len(pts)}개")
 
     def drive(self, x, z):
@@ -1014,7 +1056,7 @@ class Explorer(Node):
         p = self.probe
         if not p:
             return
-        now = time.time()
+        now = self.clock()
         if now < p["quiet_until"]:
             return                                       # Nav2 가 완전히 조용해질 때까지
         pose = self.robot_pose()
@@ -1065,7 +1107,7 @@ class Explorer(Node):
         if p.get("mode") == "takeover" and why not in ("whisker", "seen"):
             if why == "다 감":                                # Nav2 대신 도착 = Nav2 도착과 같게
                 (self.approached if p["stage"] == 2 else self.viewed).append((p["x"], p["y"]))
-                self.settle_until = time.time() + SETTLE_S
+                self.settle_until = self.clock() + SETTLE_S
                 self.say(f"crawl 로 {'경계 옆' if p['stage'] == 2 else '관찰점'} 도착 (경계 {p['x']:.2f}, {p['y']:.2f}) — 지도 갱신 {SETTLE_S:.0f}초 기다림")
             elif why == "no_path":
                 if not self.wedged(p["x"], p["y"], "crawl 플래너 길 없음", now_sure=True):
@@ -1089,7 +1131,7 @@ class Explorer(Node):
             self.give_up(p["x"], p["y"], why)             # 플래너도 길이 없음 = 벽 너머 / 너무 돌아감 / 돌 수 없는 틈
             return
         self.reached.append((p["x"], p["y"]))
-        self.settle_until = time.time() + SETTLE_S
+        self.settle_until = self.clock() + SETTLE_S
         self.say(f"더듬기 끝 ({why}) — 지도 갱신 {SETTLE_S:.0f}초 기다림")
 
     # ------------------------------------------------------------------ 끝
@@ -1108,7 +1150,7 @@ class Explorer(Node):
         Path(str(path) + "_frontiers.json").write_text(json.dumps({
             "gave_up": self.gave_up, "open": [{"x": f["x"], "y": f["y"], "size": round(f["size"], 2)} for f in self.frontiers],
             "whisker": [[round(float(x), 3), round(float(y), 3)] for x, y in self.whisker], "home_ok": home_ok}, ensure_ascii=False))
-        mins, secs = divmod(int(time.time() - self.t0), 60)
+        mins, secs = divmod(int(self.clock() - self.t0), 60)
         why = ", ".join(f"{k} {v}" for k, v in reasons.items()) or "없음"
         body = f"{mins}분 {secs}초 · 포기 {len(self.gave_up)}곳 ({why}) · Whisker 표시 {len(self.whisker)}점\n지도: {path.name}"
         title = "robot: explore done" + ("" if home_ok else ", NOT home") + ("" if ok else " (지도 저장 실패)")
@@ -1156,9 +1198,11 @@ class Explorer(Node):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--name", default="explore", help="지도 이름 앞부분")
-    a = ap.parse_args()
+    ap.add_argument("--sim", action="store_true", help="시뮬 시계(/clock)를 따름 (Gazebo)")
+    ap.add_argument("--no-init", action="store_true", help="시작 둘러보기 건너뜀 (시뮬엔 카메라·glance 가 없음)")
+    a = ap.parse_args(remove_ros_args(sys.argv)[1:])
     rclpy.init(signal_handler_options=SignalHandlerOptions.NO)   # Ctrl+C 를 우리가 잡아야 목표 취소를 보낼 수 있음
-    n = Explorer(a.name)
+    n = Explorer(a.name, sim=a.sim, init_look=False if a.no_init else None)
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:
