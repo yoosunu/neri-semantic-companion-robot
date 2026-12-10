@@ -1,0 +1,602 @@
+#!/usr/bin/env python3
+"""mover — 이동 함수 하나: go(어디로, 어떻게, 언제 그만) → 결과(성공/실패 + 이유). (12-08, Jasper 설계)
+
+"집으로" 같은 함수를 따로 만들지 않는다. 집도 그냥 장소표의 이름 하나.
+
+  go(to, how="nav2", stop=Stop(), done=콜백)
+    to   = 좌표 (x, y) / (x, y, yaw)  또는  장소 이름 "home"  (장소표 → 좌표)
+    how  = "nav2"     운전사(MPPI)에게 맡김. 넓은 곳
+           "straight" 지금 방향 그대로 똑바로 앞/뒤 (방향을 꺾지 않음). 좁은 곳 — 집 들어가기·나오기
+           "turn"     제자리에서 yaw 로 돌기 (to 의 yaw 사용)
+           ("crawl"  = 기어가기는 아직 scr_explore 안에 있음 → 나중에 여기로)
+    stop = 언제 그만 (도착 기준·시간 제한·진척 없음·앞 장애물)
+    done = 끝나면 Result 를 받는 함수
+
+  Result.reason (실패 다루기는 이걸 보고 다음 수를 정한다):
+    arrived      도착
+    no_path      Nav2 가 실패 (길 없음·복구 실패)
+    no_progress  stop.no_progress 초 동안 stop.progress_m 도 못 다가감
+    timeout      stop.timeout 초 넘음
+    blocked      straight: 가는 쪽 stop.front m 안에 LiDAR 점
+    misaligned   straight: 목표 방향과 지금 방향 차이 > MISALIGN_MAX (15°) → 먼저 turn 하라는 뜻. 바로 돌아옴 (기다림 없음)
+    no_pose      로봇 위치(TF map→base_footprint)를 모름
+    rejected     Nav2 가 목표를 안 받음
+    busy         이미 다른 이동 중
+    canceled     누가 cancel() 함
+    error        우리 코드에서 예외 (버그) → 바퀴 세우고 어디서 터졌는지 로그 (@safe)
+
+왜 겉은 함수, 속은 콜백인가: ROS 노드 안에서 "도착할 때까지 기다리기"를 하면 노드 전체(구독·타이머)가 멈춘다.
+  그래서 go() 는 바로 돌아오고, 끝나면 done(result) 이 불린다.
+
+장소표 (config/places.yaml): 지도(map) 좌표. 탐색(SLAM) 세션은 map 원점 = 출발 자리라서 출발 자리에 따라 표가 다르다.
+
+  혼자 실행 (차례대로, 실패하면 멈춤):  자리[:how] 또는 x,y[,yaw_deg][:how]
+  [VM] python3 nodes/navigation/mover.py --sim --set sim_room_1127 home_front:nav2 home_front:turn home:straight
+  [VM] python3 nodes/navigation/mover.py --sim 0.3,0 -0.2,0:straight
+"""
+import argparse
+import functools
+import math
+import sys
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+
+import rclpy
+import yaml
+from geometry_msgs.msg import PoseStamped, TwistStamped
+from nav2_msgs.action import NavigateToPose
+from rclpy.action import ActionClient
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
+from rclpy.utilities import remove_ros_args
+from sensor_msgs.msg import LaserScan
+from tf2_ros import Buffer, TransformListener
+
+STRAIGHT_V = 0.07        # m/s, 똑바로 가기 속도 (0.05 아래는 브리지가 톡톡 모드)
+TURN_W_MAX, TURN_W_MIN = 0.5, 0.15   # rad/s, 돌기 (0.13 아래는 브리지가 톡톡 모드)
+K_YAW, K_SIDE = 1.5, 3.0  # straight: 방향 오차·옆 밀림을 되돌리는 세기 (조정 대상)
+K_TURN = 1.5             # turn: 남은 각도(rad) × 이것 = 회전 속도 (rad/s), TURN_W_MIN~MAX 로 자름
+CANCEL_WAIT = 15.0       # s, Nav2 에 취소를 보냈는데 답이 없으면 우리가 끝냄
+LASER_YAW, LASER_X = math.pi, 0.078   # URDF: 라이다 0° = 로봇 뒤, 차체 중심 앞 7.8 cm
+LOOK_HALF = math.radians(20)          # straight 앞 장애물: 가는 쪽 ±20°
+MISALIGN_MAX = math.radians(15)       # straight: 목표 방향과 지금 방향이 이만큼 넘게 다르면 거절 (misaligned) → 부르는 쪽이 넓은 곳에서 turn
+                                      #   (12-08 Jasper: 초정밀. 가짜 로봇에서 15° 출발 → 도착 옆 0.5 cm, 몸 모서리 최대 2.7 cm)
+
+PLACES = Path(__file__).resolve().parents[2] / "config" / "places.yaml"
+
+
+@dataclass
+class Stop:
+    tol: float = 0.03            # m, straight 도착 기준 (nav2 는 Nav2 설정의 도착 기준을 씀)
+    yaw_tol: float = 0.05        # rad, turn 도착 기준
+    timeout: float = 120.0       # s
+    no_progress: float = 45.0    # s, 이 시간 동안
+    progress_m: float = 0.05     # m, 이만큼도 못 다가가면 no_progress (turn 은 rad 로 봄)
+    front: float = 0.0           # m, straight: 가는 쪽 이 거리 안에 점이 있으면 blocked (0 = 안 봄)
+
+
+@dataclass
+class Result:
+    ok: bool
+    reason: str
+    to: "Pose2D"
+    how: str
+    elapsed: float = 0.0
+    left: float = -1.0           # 남은 거리 m (turn 은 rad)
+    end: "Pose2D" = None         # 끝난 자리 (모르면 None)
+
+    def __str__(self):
+        text = f"{self.how} → {self.reason} ({self.elapsed:.1f} s, 남은 {self.left:.2f})"
+        if self.end is None:
+            return text
+        text += f" | 끝 ({self.end.x:+.3f}, {self.end.y:+.3f}, {math.degrees(self.end.yaw):+.1f}°)"
+        dx = self.end.x - self.to.x
+        dy = self.end.y - self.to.y
+        if self.to.yaw is None:                    # 목표에 방향이 없으면 거리만
+            return text + f" · 목표까지 {math.hypot(dx, dy) * 100:.1f} cm"
+        ux, uy = math.cos(self.to.yaw), math.sin(self.to.yaw)   # 목표 방향 단위벡터
+        fwd = dx * ux + dy * uy                    # 목표 방향으로 지나쳤나(+) 못 미쳤나(−)
+        side = -dx * uy + dy * ux                  # 목표 방향 기준 왼쪽(+) / 오른쪽(−) 밀림
+        turn = math.degrees(wrap(self.end.yaw - self.to.yaw))
+        return text + f" · 목표 기준 앞뒤 {fwd * 100:+.1f} cm, 옆 {side * 100:+.1f} cm, 방향 {turn:+.1f}°"
+
+
+@dataclass
+class Job:
+    """지금 하는 이동 하나 (self.job). go() 가 만들고 finish() 가 None 으로 돌려놓음"""
+    to: "Pose2D"                 # 목표 자세 (yaw None = 방향 상관없음) — resolve 결과
+    how: str                     # nav2 / straight / turn
+    stop: Stop                   # 언제 그만
+    done: object                 # 끝나면 부를 함수 (Result 를 받음). 없으면 None
+    t0: float                    # 시작 시각 s
+    start: "Pose2D"              # 출발 자세
+    name: str = None             # 이름으로 불렀으면 "home" 등, 좌표면 None
+    best: float = None           # 지금까지 가장 작았던 남은 거리 (progress 가 갱신)
+    best_t: float = 0.0          # 그 시각 → no_progress 판단
+    line: float = None           # straight: 따라갈 직선의 방향 (rad). 목표에 yaw 가 있으면 그것, 없으면 출발 방향
+    handle: object = None        # nav2: Nav2 목표 손잡이 (받아지면 채움, 취소할 때 씀)
+    cancel: str = None           # 취소 이유 (cancel() 이 채움)
+    cancel_t: float = 0.0        # 취소 보낸 시각
+
+@dataclass
+class Pose2D:
+    x: float
+    y: float
+    yaw: float = None     # rad. 목표에선 None = 방향 상관없음
+
+
+def wrap(a):
+    """각도를 −π ~ +π 로 (359° 와 −1° 를 같은 걸로)"""
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def clamp(v, lo, hi):
+    """v 를 lo ~ hi 안으로 자름"""
+    return max(lo, min(hi, v))
+
+
+def load_places(name, path=PLACES):
+    """config/places.yaml 의 한 묶음 → {"home": (x, y, yaw_rad)}. yaml 의 yaw 는 도(°)"""
+    if not name:
+        return {}
+    data = yaml.safe_load(Path(path).read_text())
+    places = {}
+    for place_name, v in data[name].items():          # v = [x, y] 또는 [x, y, yaw_deg]
+        yaw = math.radians(float(v[2])) if len(v) > 2 else None
+        places[place_name] = Pose2D(float(v[0]), float(v[1]), yaw)
+    return places
+
+
+def safe(fn):
+    """콜백용 안전벨트. rclpy 는 콜백에서 예외가 나면 spin 까지 올라가 노드 전체가 죽는다 (= 바퀴는 마지막 명령 그대로).
+    그래서: 어디서 무슨 값으로 터졌는지 로그 (traceback) → 바퀴 세움 → Nav2 목표도 취소 → 지금 이동을 "error" 로 끝냄.
+    버그를 고치는 게 아니라 버그가 터졌을 때 "반드시 끝난다" 약속을 지키고 고칠 단서를 남기는 것."""
+    @functools.wraps(fn)
+    def run(self, *a, **k):
+        try:
+            return fn(self, *a, **k)
+        except Exception:
+            self.node.get_logger().error(f"[go] {fn.__name__} 에서 예외 → 바퀴 세움\n{traceback.format_exc()}")
+            try:
+                self.drive(0.0, 0.0)
+                j = self.job
+                if j is not None:
+                    if j.how == "nav2" and j.handle:
+                        j.handle.cancel_goal_async()       # Nav2 도 바퀴를 굴리고 있으니 같이 세움
+                    self.finish("error", -1.0)
+            except Exception:
+                self.node.get_logger().error(f"[go] 정리 중 또 예외\n{traceback.format_exc()}")
+    return run
+
+
+class Mover:
+    """아무 노드에나 붙여 쓰는 이동 담당. 바퀴는 한 번에 하나의 이동만 (busy)."""
+
+    def __init__(self, node, places=None):
+        self.node = node
+        self.places = places or {}
+        self.job = None                      # 지금 이동: Job (위 @dataclass). 없으면 None
+        self.scan = None
+        self.tf = Buffer() # save tf topics during for few secs.
+        self.tf_listener = TransformListener(self.tf, node)
+        self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
+        self.cmd_pub = node.create_publisher(TwistStamped, "cmd_vel", 10)
+        node.create_subscription(LaserScan, "scan", lambda m: setattr(self, "scan", m), 5)
+        node.create_timer(0.1, self.tick)
+
+    # ------------------------------------------------------------------ 바깥에서 쓰는 것
+    def pose(self): # for getting robot pose in map frame
+        """지도 위 로봇 (x, y, yaw). 모르면 None"""
+        try:
+            t = self.tf.lookup_transform("map", "base_footprint", Time()) # map에서 보면 base_footprint는 Time() 시점에 어디에 있나. Time(): 가장 최근 값(TF의 경우 관례)
+            # map: 원점 = SLAM 시작 자리, base_footprint: 로봇 몸 기준점 => 바퀴 사이 바닥 한 가운데.
+        except Exception: # exceptions when TF never arrived (just started, SLAM not up). bridge dead → no exception, returns the last (stale) pose
+            return None # can return reason for no_pose
+            
+        q = t.transform.rotation # quaternion: qx, qy, qz, qw
+        siny = 2 * (q.w * q.z + q.x * q.y)          # 바닥 로봇이면 x = y = 0 → 2·w·z
+        cosy = 1 - 2 * (q.y * q.y + q.z * q.z)      #                         → 1 − 2·z²
+        yaw = math.atan2(siny, cosy) # formulation to convert quaternion to yaw
+        return Pose2D(t.transform.translation.x, t.transform.translation.y, yaw)
+
+    # the main function for moving the robot to a target location
+    def go(self, to, how="nav2", stop=None, done=None):
+        stop = stop or Stop() # specific stop conditions or default Stop()
+        target = self.resolve(to) # target location with to, to: string or tuple
+
+        # exception: if already moving, return busy result
+        if self.job:
+            return self.report(done, Result(False, "busy", target, how)) 
+
+        pose = self.pose() # get the current pose of the robot in map frame (x, y, yaw)
+        # exception: if pose is None, return no_pose result
+        if pose is None:
+            return self.report(done, Result(False, "no_pose", target, how))
+
+        now = self.clock() # current time in seconds
+        
+        # define the job (Job dataclass) with all necessary information for the movement
+        self.job = Job(to=target, how=how, stop=stop, done=done, t0=now, start=pose,
+                       name=to if isinstance(to, str) else None, best_t=now)
+
+        # logging
+        self.say(f"go {to if isinstance(to, str) else ''}({target.x:.2f}, {target.y:.2f}) ({how}) 시작")
+
+        # when nav2(mppi) drives
+        if how == "nav2": 
+            self.start_nav2(pose)
+        # when drives just straight in the current direction
+        elif how == "straight":
+            if target.yaw is not None:
+                # exception: too far off from the target direction → refuse; the caller turns first where it is safe to turn
+                if abs(wrap(target.yaw - pose.yaw)) > MISALIGN_MAX:
+                    return self.finish("misaligned", abs(wrap(target.yaw - pose.yaw)))
+                self.job.line = target.yaw
+            else:
+                self.job.line = pose.yaw # save the current yaw to job.line for straight driving
+        # when turns to a specific yaw
+        elif how == "turn":
+            # when yaw is None
+            if target.yaw is None: 
+                return self.finish("rejected", -1.0) # failed to turn because no yaw is provided
+        # when failed with other reasons
+        else:
+            return self.finish("rejected", -1.0)
+        return True
+
+    # when canceling the current movement, either by user or by watchdog
+    def cancel(self, reason="canceled"):
+        j = self.job
+
+        # exception: if no job, return
+        if not j:
+            return
+
+        # when job is nav2 and has a handle, cancel the goal and save reason and time
+        if j.how == "nav2" and j.handle: # handle mean, nav2 goal is accepted or not
+            j.cancel, j.cancel_t = reason, self.clock()
+            j.handle.cancel_goal_async()                # 답(on_nav_result)이 오면 끝냄
+        else:
+            self.finish(reason, -1.0)
+
+    # ------------------------------------------------------------------ 도구
+
+    # for exception for busy
+    @property
+    def busy(self):
+        return self.job is not None
+
+    # for logging
+    def say(self, text):
+        self.node.get_logger().info(f"[go] {text}")
+        
+    # for calculating the current time in seconds    
+    def clock(self):
+        return self.node.get_clock().now().nanoseconds * 1e-9
+
+    # for resolving the target location from a string or tuple
+    def resolve(self, to):
+        """이름 → 장소표 좌표. 좌표는 (x, y) 또는 (x, y, yaw)"""
+
+        # when string
+        if isinstance(to, str):
+            # exception: if the place not defined
+            if to not in self.places:
+                raise KeyError(f"장소표에 없음: {to} (있는 것: {', '.join(self.places) or '없음'})")
+            return self.places[to]
+        
+        # when Pose2D
+        if isinstance(to, Pose2D):
+            return to
+
+        # when tuple
+        yaw = None
+        if len(to) > 2 and to[2] is not None:
+            yaw = float(to[2])
+        return Pose2D(float(to[0]), float(to[1]), yaw)
+
+    # for drive, publish cmd_vel linear and angular velocity to the robot
+    def drive(self, v, w):
+        m = TwistStamped()
+        m.header.frame_id = "base_link"
+        m.header.stamp = self.node.get_clock().now().to_msg()
+
+        m.twist.linear.x, m.twist.angular.z = float(v), float(w)
+        self.cmd_pub.publish(m)
+
+    # for reporting
+    def report(self, done, result):
+        self.say(str(result))
+        if done:
+            done(result)
+        return False
+
+    # finish the current job and report the result
+    def finish(self, reason, left):
+        j, self.job = self.job, None # j = the current job, self.job = None (finish and initialize)
+
+        # if straight or turning, send velocity zero to stop
+        if j.how in ("straight", "turn"):
+            self.drive(0.0, 0.0)
+        ok = reason == "arrived"
+        elapsed = self.clock() - j.t0
+        end = self.pose()                          # 끝난 자리 → 결과 줄에 같이 찍음 (tf2_echo 안 봐도 되게)
+        return self.report(j.done, Result(ok, reason, j.to, j.how, elapsed, left, end))
+
+
+    def nearest_ahead(self, sign): # for avoiding conflict by checking the nearest LiDAR point in front of the robot
+        """가는 쪽(앞 sign=+1 / 뒤 −1) ±20° 안 가장 가까운 LiDAR 점까지 거리 (몸 중심 기준, m). 스캔 없으면 inf"""
+        m = self.scan # m: LaserScan
+
+        # exception: if no scan, return infinity
+        if m is None:
+            return math.inf
+
+        heading = 0.0 if sign > 0 else math.pi # front: 0, back: pi(180°)
+        best = math.inf # init with inf and keep discounting
+
+        for i, r in enumerate(m.ranges): # index, r: range
+
+            # exception: pass if r doesn't make sense (not in range_min and range_max)
+            if not (m.range_min < r < m.range_max):
+                continue
+
+            # revising with info of NERI's body & LiDAR position, calculating the angle and x, y coordinates of the point  
+            angle_laser = m.angle_min + i * m.angle_increment   # 라이다 기준 각도
+            angle_body = angle_laser + LASER_YAW                  # 몸 기준 각도 (라이다가 거꾸로 달림)
+            px = r * math.cos(angle_body) + LASER_X               # 몸 중심 기준 점 x (라이다가 7.8 cm 앞)
+            py = r * math.sin(angle_body)                         # 몸 중심 기준 점 y
+
+            bearing = math.atan2(py, px)                          # 몸 중심에서 그 점을 보는 각도
+            off = abs(wrap(bearing - heading))                    # 가는 쪽에서 벗어난 각도
+            if off < LOOK_HALF:
+                best = min(best, math.hypot(px, py))
+        return best
+
+    # ------------------------------------------------------------------ nav2
+    def start_nav2(self, pose):
+        # init
+        j = self.job
+        tx, ty, tyaw = j.to.x, j.to.y, j.to.yaw
+        yaw = tyaw if tyaw is not None else math.atan2(ty - pose.y, tx - pose.x)   # 방향이 없으면 가는 쪽을 봄
+
+        # pose
+        ps = PoseStamped()
+        ps.header.frame_id = "map" # id: map
+        ps.header.stamp = self.node.get_clock().now().to_msg() # time: stamp
+        ps.pose.position.x, ps.pose.position.y = float(tx), float(ty) # position: x, y
+        ps.pose.orientation.z, ps.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2) # orientation: quaternion (z, w) for yaw
+
+        # goal
+        goal = NavigateToPose.Goal()
+        goal.pose = ps
+
+        # exception: if nav2 server is not available, return rejected result
+        if not self.nav.wait_for_server(timeout_sec=2.0):
+            return self.finish("rejected", -1.0)
+
+        # future: send goal to nav2 server asynchronously, with feedback and result callbacks    
+        fut = self.nav.send_goal_async(goal, feedback_callback=lambda fb: self.on_nav_feedback(fb, j)) # on_nav_feedback below
+        fut.add_done_callback(lambda f: self.on_nav_accepted(f, j))
+
+    @safe
+    def on_nav_feedback(self, fb, j):
+        d = float(fb.feedback.distance_remaining) # distance remaining which is following to the goal
+        if self.job is j and d > 0.0:
+            self.progress(j, d)
+        # no exception but ok, errors gonna be caught in upper safe() wrapper
+
+    @safe
+    def on_nav_accepted(self, fut, j):
+        h = fut.result()
+
+        # exception: if the job is not the current job, return
+        if self.job is not j:
+            return
+        
+        # exception: if the goal is not accepted by nav2, return rejected result
+        if not h.accepted:
+            return self.finish("rejected", -1.0)
+
+        j.handle = h # handler
+
+        # exception: if the job is canceled, cancel the goal asynchronously
+        if j.cancel:
+            h.cancel_goal_async()
+
+        # get result    
+        h.get_result_async().add_done_callback(lambda f: self.on_nav_result(f, j))
+
+    @safe
+    def on_nav_result(self, fut, j):
+        # exception: if the job is not the current job, return
+        if self.job is not j:
+            return     
+                                
+        status = fut.result().status # 4 SUCCEEDED, 5 CANCELED, 6 ABORTED
+
+        left = j.best if j.best is not None else -1.0 # distance left
+
+        # exception: if the job is canceled, return finish with cancel reason and left distance
+        if j.cancel:
+            return self.finish(j.cancel, left)
+
+        # finish with arrived if status is 4, no_path if status is 6, and canceled for other statuses, with left distance    
+        if status == 4:
+            self.finish("arrived", 0.0)
+        elif status == 6:
+            self.finish("no_path", left)
+        else:
+            self.finish("canceled", left)
+
+    # ------------------------------------------------------------------ 진척·시간 (모든 how 공통)
+    def progress(self, j, left): # did progress or not
+        need = j.stop.progress_m if j.how != "turn" else 0.05   # 이만큼은 줄어야 진척으로 침 (m, turn 은 rad)
+        first = j.best is None
+        improved = (not first) and left < j.best - need
+        if first or improved: # best None: first record, left < j.best - 기준: 지금까지 최고 기록보다 기준만큼 더 가까워졌을 때
+            # reason of 0.05: robot can be shaked or twisted a bit anyway
+            # 0.05 gonna be revised with param later
+            j.best, j.best_t = left, self.clock() # record the new one and time 
+
+    def watchdog(self, j, left):
+        """시간 제한·진척 없음 → 이유. 괜찮으면 None"""
+        now, s = self.clock(), j.stop
+        if now - j.t0 > s.timeout:
+            return "timeout"
+        if now - j.best_t > s.no_progress:
+            return "no_progress"
+        return None
+
+    # ------------------------------------------------------------------ ticks for every 0.1 s
+    @safe
+    def tick(self): 
+        j = self.job # init
+
+        # exception
+        if not j: 
+            return
+        
+        # driver: nav2
+        if j.how == "nav2":
+            # exception
+            if j.cancel:
+                if self.clock() - j.cancel_t > CANCEL_WAIT:
+                    self.finish(j.cancel, j.best or -1.0)   # Nav2 가 취소에 답을 안 함
+                return
+
+            # reason for watchdog    
+            why = self.watchdog(j, j.best)
+            if why:
+                self.cancel(why)
+            return
+
+        # pose: straight / turn    
+        pose = self.pose()
+        # exception
+        if pose is None:
+            self.drive(0.0, 0.0)
+            return self.finish("no_pose", -1.0)
+
+        # driver: straight
+        if j.how == "straight":
+            self.tick_straight(j, pose)
+        # driver: turn    
+        else:
+            self.tick_turn(j, pose)
+
+    # helping methods for straight and turn driving
+    def tick_straight(self, j, pose):
+        """목표 점을 지나는 직선 (방향 = 목표 yaw, 없으면 출발 방향) 을 따라 목표 점의 "그 직선 위 위치"까지 앞/뒤로.
+        옆으로 밀리면 되돌리고, 방향이 틀어지면 되돌린다 (좁은 틈에서 몸이 꺾이면 끼니까)."""
+        tx, ty = j.to.x, j.to.y
+
+        h = j.line
+        ux, uy = math.cos(h), math.sin(h) # 직선 방향 단위벡터
+
+        to_x, to_y = tx - pose.x, ty - pose.y        # 로봇 → 목표 화살표
+        along = to_x * ux + to_y * uy                 # 직선 따라 남은 거리 (+ 앞, − 뒤)  = 화살표의 직선 방향 성분
+        side = to_x * uy - to_y * ux                  # 직선에서 왼쪽으로 밀린 거리       = 화살표의 직선 수직 성분
+
+        self.progress(j, abs(along))
+
+        # within tolerance, finish with arrived
+        if abs(along) < j.stop.tol:
+            return self.finish("arrived", abs(along))
+
+        sign = 1.0 if along > 0 else -1.0
+        if j.stop.front > 0 and self.nearest_ahead(sign) < j.stop.front:
+            return self.finish("blocked", abs(along))
+
+        why = self.watchdog(j, abs(along))
+        if why:
+            return self.finish(why, abs(along))
+
+        # handling
+        heading_err = wrap(h - pose.yaw)              # 선보다 얼마나 비스듬한가 (+ = 선이 왼쪽)
+        # wrap(h - pose.yaw): heading error
+        fix_heading = K_YAW * heading_err             # 비스듬함 되돌리기
+        fix_side = -K_SIDE * side * sign              # 옆 밀림 되돌리기 (후진이면 부호가 뒤집힘)
+        w = fix_heading + fix_side # means handle
+        w = clamp(w, -TURN_W_MAX, TURN_W_MAX)
+        self.drive(sign * STRAIGHT_V, w)
+
+    def tick_turn(self, j, pose):
+        err = wrap(j.to.yaw - pose.yaw)
+        self.progress(j, abs(err))
+        if abs(err) < j.stop.yaw_tol:
+            return self.finish("arrived", abs(err))
+        why = self.watchdog(j, abs(err))
+        if why:
+            return self.finish(why, abs(err))
+        speed = clamp(K_TURN * abs(err), TURN_W_MIN, TURN_W_MAX)   # 많이 남으면 빠르게, 거의 다 오면 느리게
+        direction = 1.0 if err > 0 else -1.0                        # + = 왼쪽(반시계)
+        self.drive(0.0, direction * speed)
+
+
+# ---------------------------------------------------------------------- 혼자 실행: 여러 걸음 차례대로
+def parse_step(s):
+    """"home:straight" / "0.3,0:nav2" / "0.3,0,90" → (to, how)"""
+    to, _, how = s.partition(":") # no use ':'
+    how = how or "nav2" # if string doesn't have ':', how = nav2
+    if to[0].isdigit() or to[0] in "-.": # location or coordinates
+        v = [float(x) for x in to.split(",")] # make list
+        to = Pose2D(v[0], v[1], math.radians(v[2]) if len(v) > 2 else None) # degree to radians
+    return to, how
+
+
+def main():
+    ap = argparse.ArgumentParser(description="go() 시험: 걸음들을 차례대로, 실패하면 멈춤")
+    ap.add_argument("steps", nargs="+", help="자리[:how] 또는 x,y[,yaw_deg][:how]  (how = nav2 / straight / turn)")
+    ap.add_argument("--set", default="", help="config/places.yaml 의 장소 묶음 이름")
+    ap.add_argument("--sim", action="store_true", help="시뮬 시계(/clock)를 따름")
+    a = ap.parse_args(remove_ros_args(sys.argv)[1:])
+
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO) #init  (Ctrl+C 를 우리가 잡아야 ROS 가 살아 있는 채로 Nav2 취소를 보낼 수 있음)
+    node = Node("mover", parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)] if a.sim else []) # make node
+
+    mv = Mover(node, load_places(a.set)) # make move instance
+    steps = [parse_step(s) for s in a.steps]
+    state = {"i": 0, "waiting": True, "done": False} # memos
+
+    def next_step(result=None):
+        if result is not None and not result.ok:
+            node.get_logger().warn(f"[go] {state['i']}번째에서 멈춤: {result.reason}")
+            state["done"] = True
+            return
+        if state["i"] >= len(steps):
+            node.get_logger().info("[go] 전부 끝")
+            state["done"] = True
+            return
+        to, how = steps[state["i"]]
+        state["i"] += 1
+        mv.go(to, how, done=next_step) # move self and call next_step when done like chains
+
+    def kick(): # kick to start when clock & TF ready
+        if state["waiting"] and mv.clock() > 0 and mv.pose() is not None:
+            state["waiting"] = False
+            next_step()
+
+    node.create_timer(0.5, kick)
+    try:
+        while rclpy.ok() and not state["done"]:
+            rclpy.spin_once(node, timeout_sec=0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        mv.drive(0.0, 0.0)
+        if mv.busy:
+            mv.cancel("canceled")
+            for _ in range(20):                             # cancel() 은 요청을 줄에 세우기만 함 → spin 해야 실제로 나감.
+                rclpy.spin_once(node, timeout_sec=0.1)      #   Nav2 답이 와서 끝날 때까지 (최대 2 s) 돌리고 나서 노드를 없앰
+                if not mv.busy:
+                    break
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()

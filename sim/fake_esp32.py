@@ -30,7 +30,7 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 
 WHEEL_LIMIT = 0.5        # m/s per wheel (UGV02 wiki)
-TRACK_WIDTH = 0.160      # m, TB3 burger wheel separation (stand-in for UGV02)
+TRACK_WIDTH = 0.170      # m, 12-07: UGV02 실측 (브리지 track 0.170, scr_ugv02 Gazebo 모델과 같음). 예전 0.160 = TB3 burger
 GYRO_UNITS = 15.65        # 12-07: 진짜 보드 실측 (1 °/s = 15.65, 데이터시트 16.4 아님 — ugv02_protocol.hpp). 예전 16.4 면 시뮬 회전이 4.8 % 부풀었음
 GYRO_BIAS = -15          # raw gz at rest, like the real board (10-31: −14.8 … −15.0)
 FIRMWARE_TIMEOUT = 3.0   # s (UGV02 wiki)

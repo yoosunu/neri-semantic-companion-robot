@@ -1,0 +1,181 @@
+<?xml version="1.0" ?>
+<!--
+  scr_ugv02 (12-07): 실물 NERI 몸 — 치수는 src/scr_description/urdf/ugv02.urdf.xacro (실측) 와 같게.
+  모든 위치는 모델 원점 = base_footprint (바닥) 기준.
+
+  실물과 같게 한 것
+    - 차체 252 × 230 × 94 mm, 바퀴 지름 75 mm, 좌우 바퀴 간격 170 mm
+    - LiDAR: 차체 중심 앞 7.8 cm, 창 높이 17.5 cm, 180° 돌려 달림 (frame laser), RPLIDAR C1 처럼 10 Hz · 0.5° · 12 m
+    - 팬틸트 머리: 라이다 뒤 ~10 cm, 위로 ~27 cm → 라이다 뒤쪽 ±25° 를 가림 (실물 /scan 130 빔 무응답).
+      실물처럼 "응답 없음" 이 되게 LiDAR 최소 거리 0.12 m (머리는 그보다 가까움)
+    - 키 ~27 cm → 침대 프레임(바닥 20 cm) 밑으로 못 들어감 (TurtleBot 19 cm 는 지나갔음)
+  다르게 한 것 (시뮬 안정)
+    - 6륜 스키드 스티어 대신: 가운데 두 바퀴만 굴림 + 앞뒤 미끄러지는 받침 2 개. 앞뒤 바퀴는 보이기만.
+      (스키드 미끄러짐·카펫 헛바퀴는 실물에서만 — 시뮬은 탐색기 논리 확인용)
+    - LiDAR 3 줄: VM(Ogre1) gpu_lidar 1 줄 고장 우회 (scr_burger 와 같음, docs/debugging/001)
+-->
+<sdf version="1.8">
+  <model name="scr_ugv02">
+    <pose>0 0 0 0 0 0</pose>
+
+    <link name="base_footprint"/>
+
+    <link name="base_link">
+      <inertial>
+        <pose>0 0 0.08 0 0 0</pose>
+        <mass>3.0</mass>
+        <inertia><ixx>0.02</ixx><ixy>0</ixy><ixz>0</ixz><iyy>0.02</iyy><iyz>0</iyz><izz>0.02</izz></inertia>
+      </inertial>
+      <!-- 차체 (바퀴 축 높이 0.0375 ~ 윗면 0.094) -->
+      <collision name="body_collision">
+        <pose>0 0 0.06575 0 0 0</pose>
+        <geometry><box><size>0.252 0.160 0.0565</size></box></geometry>
+      </collision>
+      <visual name="body_visual">
+        <pose>0 0 0.06575 0 0 0</pose>
+        <geometry><box><size>0.252 0.160 0.0565</size></box></geometry>
+        <material><ambient>0.2 0.2 0.2 1</ambient><diffuse>0.2 0.2 0.2 1</diffuse></material>
+      </visual>
+      <!-- 앞뒤 받침 (마찰 0) -->
+      <collision name="caster_front">
+        <pose>0.10 0 0.015 0 0 0</pose>
+        <geometry><sphere><radius>0.015</radius></sphere></geometry>
+        <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface>
+      </collision>
+      <collision name="caster_back">
+        <pose>-0.10 0 0.015 0 0 0</pose>
+        <geometry><sphere><radius>0.015</radius></sphere></geometry>
+        <surface><friction><ode><mu>0</mu><mu2>0</mu2></ode></friction></surface>
+      </collision>
+      <!-- 앞뒤 바퀴 4 개: 보이기만 -->
+      <visual name="wheel_fl_visual"><pose>0.085 0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+      <visual name="wheel_rl_visual"><pose>-0.085 0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+      <visual name="wheel_fr_visual"><pose>0.085 -0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+      <visual name="wheel_rr_visual"><pose>-0.085 -0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+      <!-- 라이다 판 (바닥 ~14 cm) -->
+      <collision name="plate_collision">
+        <pose>0 0 0.14 0 0 0</pose>
+        <geometry><box><size>0.20 0.16 0.005</size></box></geometry>
+      </collision>
+      <visual name="plate_visual">
+        <pose>0 0 0.14 0 0 0</pose>
+        <geometry><box><size>0.20 0.16 0.005</size></box></geometry>
+        <material><ambient>0.7 0.7 0.7 1</ambient><diffuse>0.7 0.7 0.7 1</diffuse></material>
+      </visual>
+      <!-- 라이다 몸통 (보이기만 — 광선은 아래 센서) -->
+      <visual name="lidar_visual">
+        <pose>0.078 0 0.175 0 0 0</pose>
+        <geometry><cylinder><radius>0.028</radius><length>0.04</length></cylinder></geometry>
+        <material><ambient>0.1 0.3 0.9 1</ambient><diffuse>0.1 0.3 0.9 1</diffuse></material>
+      </visual>
+      <!-- 팬틸트 머리: 라이다 뒤쪽을 가리고, 침대 프레임에 부딪힘 -->
+      <collision name="head_collision">
+        <pose>-0.022 0 0.2075 0 0 0</pose>
+        <geometry><box><size>0.06 0.09 0.125</size></box></geometry>
+      </collision>
+      <visual name="head_visual">
+        <pose>-0.022 0 0.2075 0 0 0</pose>
+        <geometry><box><size>0.06 0.09 0.125</size></box></geometry>
+        <material><ambient>0.85 0.85 0.85 1</ambient><diffuse>0.85 0.85 0.85 1</diffuse></material>
+      </visual>
+
+      <sensor name="rplidar_c1" type="gpu_lidar">
+        <always_on>true</always_on>
+        <visualize>false</visualize>
+        <pose>0.078 0 0.175 0 0 3.14159265</pose>
+        <update_rate>10</update_rate>
+        <topic>scan</topic>
+        <gz_frame_id>laser</gz_frame_id>
+        <lidar>
+          <scan>
+            <horizontal>
+              <samples>720</samples>
+              <resolution>1.0</resolution>
+              <min_angle>-3.14159265</min_angle>
+              <max_angle>3.13722</max_angle>
+            </horizontal>
+            <vertical>
+              <samples>3</samples>
+              <resolution>1.0</resolution>
+              <min_angle>-0.0087</min_angle>
+              <max_angle>0.0087</max_angle>
+            </vertical>
+          </scan>
+          <range>
+            <min>0.12</min>
+            <max>12.0</max>
+            <resolution>0.01</resolution>
+          </range>
+          <noise><type>gaussian</type><mean>0.0</mean><stddev>0.01</stddev></noise>
+        </lidar>
+      </sensor>
+    </link>
+
+    <link name="imu_link">
+      <sensor name="imu" type="imu">
+        <always_on>true</always_on>
+        <update_rate>100</update_rate>
+        <topic>imu</topic>
+      </sensor>
+    </link>
+
+    <link name="mid_left_wheel">
+      <inertial><pose>0 0.085 0.0375 -1.5708 0 0</pose><mass>0.1</mass>
+        <inertia><ixx>5e-05</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-05</iyy><iyz>0</iyz><izz>7e-05</izz></inertia></inertial>
+      <collision name="c"><pose>0 0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <surface><friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction></surface></collision>
+      <visual name="v"><pose>0 0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+    </link>
+    <link name="mid_right_wheel">
+      <inertial><pose>0 -0.085 0.0375 -1.5708 0 0</pose><mass>0.1</mass>
+        <inertia><ixx>5e-05</ixx><ixy>0</ixy><ixz>0</ixz><iyy>5e-05</iyy><iyz>0</iyz><izz>7e-05</izz></inertia></inertial>
+      <collision name="c"><pose>0 -0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <surface><friction><ode><mu>1.0</mu><mu2>1.0</mu2></ode></friction></surface></collision>
+      <visual name="v"><pose>0 -0.085 0.0375 -1.5708 0 0</pose>
+        <geometry><cylinder><radius>0.0375</radius><length>0.035</length></cylinder></geometry>
+        <material><ambient>0.05 0.05 0.05 1</ambient><diffuse>0.05 0.05 0.05 1</diffuse></material></visual>
+    </link>
+
+    <joint name="base_joint" type="fixed"><parent>base_footprint</parent><child>base_link</child></joint>
+    <joint name="imu_joint" type="fixed"><parent>base_link</parent><child>imu_link</child></joint>
+    <joint name="mid_left_wheel_joint" type="revolute">
+      <parent>base_link</parent><child>mid_left_wheel</child>
+      <pose>0 0.085 0.0375 -1.5708 0 0</pose>
+      <axis><xyz>0 0 1</xyz><limit><effort>20</effort></limit></axis>
+    </joint>
+    <joint name="mid_right_wheel_joint" type="revolute">
+      <parent>base_link</parent><child>mid_right_wheel</child>
+      <pose>0 -0.085 0.0375 -1.5708 0 0</pose>
+      <axis><xyz>0 0 1</xyz><limit><effort>20</effort></limit></axis>
+    </joint>
+
+    <plugin filename="gz-sim-diff-drive-system" name="gz::sim::systems::DiffDrive">
+      <left_joint>mid_left_wheel_joint</left_joint>
+      <right_joint>mid_right_wheel_joint</right_joint>
+      <wheel_separation>0.170</wheel_separation>
+      <wheel_radius>0.0375</wheel_radius>
+      <max_linear_acceleration>1.0</max_linear_acceleration>
+      <topic>cmd_vel</topic>
+      <odom_topic>odom</odom_topic>
+      <frame_id>odom</frame_id>
+      <child_frame_id>base_footprint</child_frame_id>
+      <odom_publisher_frequency>30</odom_publisher_frequency>
+      <tf_topic>/tf</tf_topic>
+    </plugin>
+    <plugin filename="gz-sim-joint-state-publisher-system" name="gz::sim::systems::JointStatePublisher">
+      <topic>joint_states</topic>
+    </plugin>
+  </model>
+</sdf>

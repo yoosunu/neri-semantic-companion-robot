@@ -11,6 +11,9 @@ the upstream TurtleBot3 sources. Differences from upstream:
     so the robot moves through our ugv02_bridge, and /odom + odom->base_footprint TF come only from
     the bridge -- exactly like the real UGV02.
 World, meshes, URDF and bridge config are reused from turtlebot3_gazebo.
+  - robot argument (12-07): burger (default, old) | ugv02 = NERI body (models/scr_ugv02, TF from
+    scr_description/urdf/ugv02.urdf.xacro: base_footprint -> base_link -> laser, LiDAR rotated 180 deg).
+    sim/robot uses ugv02 when WORLD= is set.
 """
 import os
 import tempfile
@@ -47,6 +50,8 @@ def generate_launch_description():
         DeclareLaunchArgument('gui', default_value='true', description='Start the Gazebo GUI'),
         DeclareLaunchArgument('x_pose', default_value='-2.0'),
         DeclareLaunchArgument('y_pose', default_value='-0.5'),
+        DeclareLaunchArgument('robot', default_value='burger',
+                              description='burger (TurtleBot3) | ugv02 (NERI body, models/scr_ugv02)'),
         DeclareLaunchArgument('ugv02_mode', default_value='false',
                               description='true: Gazebo cmd_vel/odom/tf renamed to /sim/*, '
                                           'robot driven only via ugv02_bridge + fake_esp32'),
@@ -77,29 +82,26 @@ def generate_launch_description():
         condition=IfCondition(gui),
     )
 
-    with open(os.path.join(tb3, 'urdf', 'turtlebot3_burger.urdf'), 'r') as f:
-        robot_description = f.read()
+    def make_robot(context):
+        """robot 인자에 따라 TF 설계도(URDF)와 Gazebo 모델을 고름 (12-07)"""
+        which = LaunchConfiguration('robot').perform(context).lower()
+        if which == 'ugv02':
+            import xacro
+            urdf = os.path.join(get_package_share_directory('scr_description'), 'urdf', 'ugv02.urdf.xacro')
+            robot_description = xacro.process_file(urdf).toxml()
+            model, name = os.path.join(pkg, 'models', 'scr_ugv02', 'model.sdf'), 'ugv02'
+        else:
+            with open(os.path.join(tb3, 'urdf', 'turtlebot3_burger.urdf'), 'r') as f:
+                robot_description = f.read()
+            model, name = os.path.join(pkg, 'models', 'scr_burger', 'model.sdf'), 'burger'
+        return [
+            Node(package='robot_state_publisher', executable='robot_state_publisher', name='robot_state_publisher',
+                 output='screen', parameters=[{'use_sim_time': use_sim_time, 'robot_description': robot_description}]),
+            Node(package='ros_gz_sim', executable='create', output='screen',
+                 arguments=['-name', name, '-file', model, '-x', x_pose.perform(context), '-y', y_pose.perform(context), '-z', '0.01']),
+        ]
 
-    robot_state_publisher = Node(
-        package='robot_state_publisher',
-        executable='robot_state_publisher',
-        name='robot_state_publisher',
-        output='screen',
-        parameters=[{'use_sim_time': use_sim_time, 'robot_description': robot_description}],
-    )
-
-    spawn_robot = Node(
-        package='ros_gz_sim',
-        executable='create',
-        arguments=[
-            '-name', 'burger',
-            '-file', os.path.join(pkg, 'models', 'scr_burger', 'model.sdf'),
-            '-x', x_pose,
-            '-y', y_pose,
-            '-z', '0.01',
-        ],
-        output='screen',
-    )
+    robot_nodes = OpaqueFunction(function=make_robot)
 
     # Same topics as upstream burger (clock, joint_states, odom, tf, cmd_vel[TwistStamped], imu, scan).
     def make_bridge(context):
@@ -127,5 +129,5 @@ def generate_launch_description():
     bridge = OpaqueFunction(function=make_bridge)
 
     return LaunchDescription(
-        declare_args + resource_paths + [gz_server, gz_client, robot_state_publisher, spawn_robot, bridge]
+        declare_args + resource_paths + [gz_server, gz_client, robot_nodes, bridge]
     )

@@ -77,7 +77,7 @@ cmd_up() {  # cmd_up [slam]
     if [ -n "$WORLD" ]; then
         local wf="$WORLD"; [ -f "$wf" ] || wf="$REPO/sim/worlds/$WORLD.sdf"
         [ -f "$wf" ] || { echo "월드 없음: $WORLD (python3 tools/sim/map2world.py <지도.yaml> 로 먼저 만들기)"; exit 1; }
-        wargs="world:=$wf x_pose:=${X:-0.0} y_pose:=${Y:-0.0}"
+        wargs="world:=$wf x_pose:=${X:-0.0} y_pose:=${Y:-0.0} robot:=${ROBOT:-ugv02}"   # 12-07: 집 월드는 NERI 몸 (ROBOT=burger 로 예전 것)
     fi
     layer world  "ros2 launch scr_gazebo sim_world.launch.py ugv02_mode:=true gui:=${GUI:-true} $wargs"
     layer serial "socat -d -d pty,raw,echo=0,link=/tmp/ugv02_bridge pty,raw,echo=0,link=/tmp/ugv02_esp32"
