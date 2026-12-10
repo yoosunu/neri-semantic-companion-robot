@@ -7,6 +7,8 @@
   /semantic/markers   MarkerArray — RViz 테두리 + 이름 (RViz: Add → By topic → /semantic/markers)
 
     python3 tools/sim/room_pub.py "Claude outputs/room_1127/room_at_1150.json" --sim
+    로봇을 (0,0) 이 아닌 곳에 세웠으면 (X= Y= robot up) 같은 값을 --start 로: SLAM 지도 원점 = 로봇 출발 자리라서 가구를 그만큼 옮김
+    python3 tools/sim/room_pub.py "Claude outputs/room_1127/room_at_1150.json" --sim --start -0.45 1.05
 """
 import argparse
 import json
@@ -50,14 +52,15 @@ def fill(poly):
 
 
 class RoomPub(Node):
-    def __init__(self, room, sim):
+    def __init__(self, room, sim, start=(0.0, 0.0)):
         super().__init__("room_pub", parameter_overrides=[Parameter("use_sim_time", Parameter.Type.BOOL, True)] if sim else [])
         self.items = []                                   # (이름, 종류, 다각형)
+        sx, sy = start                                    # 12-10: 출발 자리만큼 옮김 (출발 방향은 0° 가정)
         for f in room.get("furniture", []):
             poly = circle(*f["center"], f["radius"]) if f.get("shape") == "round" else f["corners"]
-            self.items.append((f["id"], f["kind"], "furniture", poly))
+            self.items.append((f["id"], f["kind"], "furniture", [(x - sx, y - sy) for x, y in poly]))
         for h in room.get("floor_hazards", []):
-            self.items.append((h["id"], h["kind"], "hazard", h["corners_guess"]))
+            self.items.append((h["id"], h["kind"], "hazard", [(x - sx, y - sy) for x, y in h["corners_guess"]]))
         self.pts = [p for _, _, _, poly in self.items for p in fill(poly)]
         self.furn = json.dumps([{"name": kind, "corners": [[round(x, 3), round(y, 3)] for x, y in poly]}
                                 for _, kind, what, poly in self.items if what == "furniture"])
@@ -100,9 +103,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("room", help="room.json (neri.room/1)")
     ap.add_argument("--sim", action="store_true", help="시뮬 시계 (/clock)")
+    ap.add_argument("--start", nargs=2, type=float, default=[0.0, 0.0], metavar=("X", "Y"),
+                    help="로봇 출발 자리 (robot up 의 X= Y= 와 같은 값). 가구를 그만큼 옮김")
     a = ap.parse_args(remove_ros_args(sys.argv)[1:])
     rclpy.init()
-    n = RoomPub(json.load(open(a.room, encoding="utf-8")), a.sim)
+    n = RoomPub(json.load(open(a.room, encoding="utf-8")), a.sim, tuple(a.start))
     try:
         rclpy.spin(n)
     except KeyboardInterrupt:

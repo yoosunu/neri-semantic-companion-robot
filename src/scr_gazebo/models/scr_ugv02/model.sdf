@@ -99,8 +99,12 @@
             <horizontal>
               <samples>720</samples>
               <resolution>1.0</resolution>
-              <min_angle>-3.14159265</min_angle>
-              <max_angle>3.13722</max_angle>
+              <!-- 12-10: −180°~+180° → 0°~360°. VM(Ogre1) gpu_lidar 는 한 바퀴 이음매 광선에 엉터리 값(= 최소 거리)을 냄.
+                   라이다가 180° 돌려 달려서 이음매(라이다 ±180°)가 로봇 정면 → 정면 0.23 m 에 유령 장애물 (로봇 따라 돎,
+                   집 앞 틈을 막아 step 분신 2개). 0°~360° 로 바꾸면 이음매 = 라이다 0° = 로봇 뒤 (팬틸트 머리가 어차피 가리는 쪽).
+                   실물 RPLIDAR 는 이 버그 없음. 버거는 라이다를 똑바로 달아 이음매가 뒤라서 안 보였음 -->
+              <min_angle>0.0</min_angle>
+              <max_angle>6.27445</max_angle>
             </horizontal>
             <vertical>
               <samples>3</samples>
@@ -110,7 +114,9 @@
             </vertical>
           </scan>
           <range>
-            <min>0.12</min>
+            <!-- 12-10: 0.12 → 0.15. 팬틸트 머리가 라이다 뒤 0.07~0.137 m 에 있어서 0.12 넘는 부분이 SLAM 지도에 벽으로 찍힘
+                 (로봇 바로 뒤 5 cm 에 벽 → 로봇 칸이 장애물 안 → step 분신 0개). 머리 가장 먼 모서리 0.137 < 0.15 -->
+            <min>0.15</min>
             <max>12.0</max>
             <resolution>0.01</resolution>
           </range>
