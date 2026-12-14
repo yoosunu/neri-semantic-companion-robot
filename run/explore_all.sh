@@ -1,0 +1,49 @@
+#!/bin/bash
+# [Pi] 탐색 한 판 전부 한 번에 (12-15 Jasper: "매번 다 켜는 것 짜증"). 로봇을 집 주머니에 (앞이 바깥) 놓고 실행.
+#   nav(브리지·라이다·SLAM·Nav2) → 위스커 끔 → ToF → 비전(카메라·고개·사령관·바닥·힐끗·이름표·물체·위험물) → 기다림 → explore
+#   bash ~/semantic-companion-robot/run/explore_all.sh [지도이름=room]        끄기: bash ~/semantic-companion-robot/run/stop_all.sh
+#   환경 변수: VISION=0 (비전 안 켬) · WHISKER=1 (위스커 켜 둠) · WAIT=20 (비전 켜고 출발까지 초) · EXPLORE=0 (켜기만, 출발 안 함)
+#   진행: tmux capture-pane -pt explore | grep -v '^$' | tail -5     기록: logs/lab/explore/last.log, ~/scr_logs/<날짜>/
+R=~/semantic-companion-robot
+NAME=${1:-room}
+LOGD=~/scr_logs/$(date +%Y-%m-%d); mkdir -p "$LOGD"; STAMP=$(date +%H%M)
+say() { echo "[$(date +%H:%M:%S)] $*"; }
+
+say "정리 중"
+bash $R/run/stop_all.sh quiet; pkill -f camera_ros/camera_node 2>/dev/null
+
+say "nav 켜는 중 (브리지 자이로 영점 3 s + SLAM·Nav2)"
+tmux new -d -s nav "bash -ic 'ros2 launch scr_bringup nav.launch.py ugv_port:=/dev/ttyAMA0 2>&1 | tee -ia $LOGD/nav_$STAMP.log; exec bash'"
+source ~/scr_ws/install/setup.bash
+for i in $(seq 1 60); do                                  # 고정 35 s 대신: 전역 비용지도가 나오면 준비 끝 (최대 60 s)
+  sleep 1
+  timeout 2 ros2 topic echo --once /global_costmap/costmap --field info.width >/dev/null 2>&1 && break
+done
+say "nav 준비 (${i} s)"
+
+if [ "${WHISKER:-0}" = "0" ]; then
+  pkill -f nodes/navigation/whisker.py; sleep 1
+  say "위스커 끔 ($(pgrep -fc nodes/navigation/whisker.py)개 남음)"
+fi
+
+tmux new -d -s tof "bash -ic 'source ~/scr_ws/install/setup.bash && cd $R && ~/tof-venv/bin/python -u nodes/perception/tof_node.py; exec bash'"
+say "ToF 켬"
+
+if [ "${VISION:-1}" = "1" ]; then
+  tmux new -d -s cam "bash $R/run/cam_run.sh 640 480 10; exec bash"; sleep 5
+  tmux new -d -s look "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/behavior/look_at_person.py --ros-args -p scan:=false; exec bash'"
+  tmux new -d -s exec "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/behavior/executive.py --ros-args -p doze_after:=[3600.0,3600.0]; exec bash'"
+  tmux new -d -s floor "bash -ic 'python3 -u $R/nodes/perception/floor_perception.py --ros-args -p stream_port:=8085; exec bash'"
+  tmux new -d -s inspect "bash -ic 'source ~/scr_ws/install/setup.bash; ~/yolo_venv/bin/python -u $R/nodes/perception/glance_node.py --ros-args -p stream_port:=8086 -p yoloe_model:=$HOME/models/yoloe-26s-seg-home.onnx; exec bash'"
+  tmux new -d -s labels "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/perception/semantic_markers.py; exec bash'"
+  tmux new -d -s world "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/world_model.py 2>&1 | tee -ia $LOGD/world_$STAMP.log; exec bash'"
+  tmux new -d -s hazard "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/floor_hazard.py 2>&1 | tee -ia $LOGD/hazard_$STAMP.log; exec bash'"
+  say "비전 켬 → ${WAIT:-20} s 기다림 (고개 돌려 보고 발닦개·침대를 칠할 시간)"
+  sleep ${WAIT:-20}
+fi
+
+say "세션 $(tmux ls | wc -l)개 · $(tmux capture-pane -pt tof | grep -v '^$' | tail -1 | grep -o '[0-9.]* Hz' | head -1) ToF · 부하 $(cut -d' ' -f1 /proc/loadavg)"
+if [ "${EXPLORE:-1}" = "1" ]; then
+  tmux new -d -s explore "bash -ic 'cd $R && python3 -u nodes/navigation/explore.py --out 1.40 --name $NAME 2>&1 | tee -ia $LOGD/explore_$STAMP.log; exec bash'"
+  say "출발 (진행: tmux capture-pane -pt explore | grep -v '^\$' | tail -5)"
+fi
