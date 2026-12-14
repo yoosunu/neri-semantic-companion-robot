@@ -21,6 +21,9 @@ controller_server:
       wz_max: 0.5                        # 실물 0.25 × 2
       critics: ["ConstraintCritic", "CostCritic", "GoalCritic",
                 "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]   # GoalAngleCritic 뺌 (실물 탐색 모드)
+      CostCritic:                        # 12-15 몸을 네모(footprint)로 봄. 기본(false)은 중심 칸 + 동그라미(지름 35 cm) →
+        consider_footprint: true         #   중심 칸 비용 99(부풀리기 안) 이면 회전까지 전부 '충돌' → 제자리에서 못 나옴 (실물·시뮬 4번).
+                                         #   네모(24 × 26 cm)로 보면 실제로 닿을 때만 충돌. wiggle ① 몸 검사와 같은 생각 (Jasper: "이 정도는 지나가도 됨")
 
 collision_monitor:
   ros__parameters:

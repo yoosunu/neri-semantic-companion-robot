@@ -62,6 +62,7 @@ K_TURN = 1.5             # turn: 남은 각도(rad) × 이것 = 회전 속도 (r
 CANCEL_WAIT = 15.0       # s, Nav2 에 취소를 보냈는데 답이 없으면 우리가 끝냄
 LASER_YAW, LASER_X = math.pi, 0.078   # URDF: 라이다 0° = 로봇 뒤, 차체 중심 앞 7.8 cm
 LOOK_HALF = math.radians(20)          # straight 앞 장애물: 가는 쪽 ±20°
+REPLAN_JUMP = 0.20                    # m, nav2: 남은 길이 이만큼 넘게 늘면 Nav2 가 길을 새로 짠 것 (12-15 실물: 의자 우회 중 no_progress)
 MISALIGN_MAX = math.radians(15)       # straight: 목표 방향과 지금 방향이 이만큼 넘게 다르면 거절 (misaligned) → 부르는 쪽이 넓은 곳에서 turn
                                       #   (12-08 Jasper: 초정밀. 가짜 로봇에서 15° 출발 → 도착 옆 0.5 cm, 몸 모서리 최대 2.7 cm)
 
@@ -436,6 +437,13 @@ class Mover:
     def progress(self, j, left): # did progress or not
         need = j.stop.progress_m if j.how != "turn" else 0.05   # 이만큼은 줄어야 진척으로 침 (m, turn 은 rad)
         first = j.best is None
+        # 12-15: Nav2 가 길을 새로 짜면 (의자를 확신하고 돌아가는 길) 남은 길이 확 늘어남 → 예전 최고 기록을 못 깨서 잘 가는데도 no_progress.
+        #   남은 길이 REPLAN_JUMP 넘게 늘면 = 새 길 → 기록을 지금 값으로 새로 시작 (nav2 만. straight·turn 은 남은 양이 늘 일이 없음)
+        replanned = (not first) and j.how == "nav2" and left > j.best + REPLAN_JUMP
+        if replanned:
+            self.node.get_logger().info(f"[go] 새 길: 남은 길 {j.best:.2f} → {left:.2f} m, 진척 기록 다시 시작")
+            j.best, j.best_t = left, self.clock()
+            return
         improved = (not first) and left < j.best - need
         if first or improved: # best None: first record, left < j.best - 기준: 지금까지 최고 기록보다 기준만큼 더 가까워졌을 때
             # reason of 0.05: robot can be shaked or twisted a bit anyway

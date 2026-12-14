@@ -40,6 +40,7 @@ from rclpy.utilities import remove_ros_args
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nbv  # noqa: E402
+import wiggle  # noqa: E402
 from mover import LASER_X, LASER_YAW, Mover, Pose2D, Stop  # noqa: E402
 from sensor_msgs.msg import LaserScan  # noqa: E402
 
@@ -55,6 +56,12 @@ MOVE_STOP = Stop(timeout=90.0, no_progress=30.0)
 TURN_STOP = Stop(timeout=20.0, no_progress=10.0, yaw_tol=math.radians(5))    # 도착 뒤 방향 맞추기 (5° 안)
 APPROACH_MIN = 0.05      # m, Nav2 도착 뒤 목표까지 이보다 멀면 우리가 다가감
 APPROACH_STOP = Stop(tol=0.03, timeout=15.0, no_progress=8.0, front=0.20)  # straight 다가가기 (몸 중심 20 cm 안에 점 → blocked)
+ESCAPE_COST = 50         # Nav2 에 넘기기 전 지금 자리 전역 비용이 이 이상이면 먼저 빠져나옴 (12-15 Jasper: "비싼 곳이면 일단 나와야 상식")
+ESCAPE_NEAR = 0.10       # m, 마지막 다가가기 끝 자리에서 이 안에 있을 때만 "들어온 길로 빼기" (아니면 어떻게 왔는지 모름 → v0 는 그냥 Nav2)
+ESCAPE_STOP = Stop(tol=0.03, timeout=20.0, no_progress=6.0, front=0.0)   # 빼기 = 들어온 직선 그대로 후진 (지나온 길, 뒤는 안 봄)
+ESCAPE_R = (0.10, 0.60, 0.05)      # m, 좋은 자리 찾기: 반지름 범위·간격 (12-15 Jasper: "앞으로만 말고, 후진처럼 좋은 자리로 빼기")
+ESCAPE_DIRS = 24                   # 방향 수 (15°)
+ESCAPE_V, ESCAPE_W = 0.08, 0.25    # m/s, rad/s — 고를 때 시간으로 셈 (실물 속도, nbv 회전 비용과 같은 생각)
 BODY_R = 0.15            # m, 로봇이 서 있는 자리 = 무조건 빈칸 (몸이 있는 곳에 장애물이 있을 리 없음. Nav2 의 footprint clearing 과 같은 생각)
                          #   12-10: 시뮬에서 팬틸트 머리가 로봇 바로 뒤 벽으로 찍혀 분신 0개였음
 
@@ -140,6 +147,7 @@ class Stepper:
         self.trail = []                          # 서 봤던 자리 [(x, y)] — 다시 고르지 않음
         self.n = 0
         self.job = None                          # 지금 발자국 기록 (dict)
+        self.last_in = None                      # 12-15 마지막 다가가기: {"from": Nav2 가 멈춘 자리 (yaw = 다가간 방향), "end": (x, y)} → 빼기에 씀
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         node.create_subscription(OccupancyGrid, "map", self.on_map, latched)
         node.create_subscription(OccupancyGrid, "global_costmap/costmap", lambda m: setattr(self, "cost_msg", m), latched)
@@ -260,7 +268,8 @@ class Stepper:
                  f"보고 {chosen['gain']:.2f} m² · 길 {chosen['dist']:.2f} m · 회전 {math.degrees(chosen['turn']):.0f}° → 감")
         self.job = {"r": r, "done": done, "ids": chosen["ids"], "info": info, "w": grid.shape[1],
                     "known0": known_area(grid, info), "t_go": self.clock(), "settle_since": None, "scan_n0": 0}
-        self.mover.go(Pose2D(chosen["x"], chosen["y"], chosen["yaw"]), "nav2", stop=MOVE_STOP, done=self.on_moved)
+        to = Pose2D(chosen["x"], chosen["y"], chosen["yaw"])
+        self.leave(lambda: self.mover.go(to, "nav2", stop=MOVE_STOP, done=self.on_moved))   # 12-15: 비싼 곳이면 먼저 빠져나옴
 
     # ------------------------------------------------------------------ ④ 결과 (가기 끝) → ⑤ 기다리기
     def on_moved(self, res):
@@ -278,6 +287,7 @@ class Stepper:
         # 앞으로만 다가감 (12-11 규칙: 후진은 우리가 운전대를 뺏어서 지나온 길로 갈 때만 — 집 들어가기 등).
         #   12-10 판은 "앞/뒤 중 덜 도는 쪽" 이라 20 cm 까지 후진할 수 있었음 → 뺌. 도는 양은 고를 때 회전 비용으로 셈
         j["line"] = math.atan2(c["y"] - pose.y, c["x"] - pose.x)           # 목표 쪽 방향
+        j["in_from"] = (pose.x, pose.y)                                    # 다가가기 시작 = Nav2 가 멈춘 자리 (빼기 목적지)
         self.mover.go(Pose2D(pose.x, pose.y, j["line"]), "turn", stop=TURN_STOP, done=self.on_line_turned)
 
     def on_line_turned(self, res):
@@ -293,7 +303,102 @@ class Stepper:
         if j is None:
             return
         j["r"].approach = res                                               # 못 다가가도 (blocked 등) 거기서 돌고 봄
+        p = self.mover.pose()
+        if p is not None:
+            fx, fy = j["in_from"]
+            self.last_in = {"from": Pose2D(fx, fy, j["line"]), "end": (p.x, p.y)}
         self.final_turn()
+
+    # ------------------------------------------------------------------ 12-15 빠져나오기 (Nav2 에 넘기기 전)
+    def cost_here(self, x, y):
+        """전역 비용지도 (x, y) 값 0~100. 모르면 None"""
+        cm = self.cost_msg
+        if cm is None:
+            return None
+        i = int((y - cm.info.origin.position.y) / cm.info.resolution)
+        k = int((x - cm.info.origin.position.x) / cm.info.resolution)
+        if not (0 <= i < cm.info.height and 0 <= k < cm.info.width):
+            return None
+        return cm.data[i * cm.info.width + k]
+
+    def leave(self, then):
+        """지금 자리가 비싸고 (비용 ≥ ESCAPE_COST) 방금 우리가 밀고 들어온 직선이 있으면 → 그 직선 그대로 후진해서 뺀 뒤 then().
+        아니면 바로 then(). (12-15 시뮬: 분신 자리에 2 cm 까지 밀어 넣은 뒤 Nav2 가 31.8 s 동안 5 cm 움직이고 no_progress.
+         MPPI 는 출발점이 비싸면 모든 길이 나빠 보여 제자리에서 돌기만 함. 넣은 사람이 뺀다 → 분신은 계속 과감하게 골라도 됨)"""
+        li, self.last_in = self.last_in, None
+        p = self.mover.pose()
+        c = None if p is None else self.cost_here(p.x, p.y)
+        if p is None or c is None or c < ESCAPE_COST:
+            return then()
+        if li is None or math.hypot(p.x - li["end"][0], p.y - li["end"][1]) > ESCAPE_NEAR:
+            return self.escape_any(p, c, then)                             # 2순위: 둘레에서 좋은 자리 찾아 빼기
+        back = li["from"]
+        self.say(f"비싼 자리 (비용 {c}) → 들어온 직선으로 빼기 ({back.x:+.2f}, {back.y:+.2f})")
+
+        def backed(r):
+            self.say(f"빼기 {r} · 비용 {self.cost_here(*self.mover_xy())}")
+            then()
+        self.mover.go(Pose2D(p.x, p.y, back.yaw), "turn", stop=TURN_STOP,
+                      done=lambda r: self.mover.go(back, "straight", stop=ESCAPE_STOP, done=backed))
+
+    def cost_grid(self):
+        """전역 비용지도 → wiggle 이 읽는 지도 (100 = 막힘(라이다·ToF·비전·위스커), −1 = 모름, 0 = 나머지)"""
+        cm = self.cost_msg
+        c = np.array(cm.data, dtype=np.int16).reshape(cm.info.height, cm.info.width)
+        g = np.where(c < 0, nbv.UNKNOWN, np.where(c >= 100, nbv.OCC, nbv.FREE)).astype(np.int16)
+        return g, {"res": cm.info.resolution, "ox": cm.info.origin.position.x, "oy": cm.info.origin.position.y}
+
+    def find_escape(self, p):
+        """둘레 (ESCAPE_R 반지름 × ESCAPE_DIRS 방향) 에서 비용 < ESCAPE_COST 인 자리. 가는 법 = 그쪽 보고 앞으로 / 반대쪽 보고 뒤로.
+        시간 (거리 ÷ v + 회전 ÷ w) 짧은 순으로 몸 검사 (wiggle ①): 도는 동안·가는 동안 몸 여유가 지금보다 나빠지지 않으면 채택.
+        반환: (목표 Pose2D (yaw = 가는 동안 몸 방향), 비용, 앞/뒤) 또는 None"""
+        grid, info = self.cost_grid()
+        now_clear, _ = wiggle.body_clear(grid, info, p.x, p.y, p.yaw, unknown_wall=False)
+        floor = min(0.0, now_clear) - 0.005                                # 지금보다 나빠지지만 않으면 OK (이미 살짝 겹쳐 있을 수 있음)
+        cands = []
+        r0, r1, dr = ESCAPE_R
+        for i in range(int(round((r1 - r0) / dr)) + 1):
+            r = r0 + i * dr
+            for k in range(ESCAPE_DIRS):
+                a = p.yaw + 2 * math.pi * k / ESCAPE_DIRS
+                tx, ty = p.x + r * math.cos(a), p.y + r * math.sin(a)
+                c = self.cost_here(tx, ty)
+                if c is None or c < 0 or c >= ESCAPE_COST:
+                    continue
+                for fwd in (True, False):
+                    head = a if fwd else math.atan2(math.sin(a + math.pi), math.cos(a + math.pi))
+                    turn = abs(math.atan2(math.sin(head - p.yaw), math.cos(head - p.yaw)))
+                    cands.append((r / ESCAPE_V + turn / ESCAPE_W, c, tx, ty, head, turn, fwd))
+        cands.sort(key=lambda t: (t[0], t[1]))
+        for t, c, tx, ty, head, turn, fwd in cands:
+            n = max(1, int(turn / math.radians(10)))                       # 도는 동안 10° 마다 몸 검사
+            d = math.atan2(math.sin(head - p.yaw), math.cos(head - p.yaw))
+            if any(wiggle.body_clear(grid, info, p.x, p.y, p.yaw + d * i / n, unknown_wall=False)[0] < floor
+                   for i in range(1, n + 1)):
+                continue
+            if wiggle.line_clear(grid, info, p.x, p.y, tx, ty, head, unknown_wall=False)[0] < floor:
+                continue
+            return Pose2D(tx, ty, head), c, fwd, t
+        return None
+
+    def escape_any(self, p, c, then):
+        found = self.find_escape(p)
+        if found is None:
+            self.say(f"비싼 자리 (비용 {c}) — 둘레 {ESCAPE_R[1]:.1f} m 안에 몸이 갈 수 있는 싼 자리 없음 → 그냥 Nav2")
+            return then()
+        to, c2, fwd, t = found
+        self.say(f"비싼 자리 (비용 {c}) → 좋은 자리로 빼기 ({to.x:+.2f}, {to.y:+.2f}) 비용 {c2} · "
+                 f"{'앞으로' if fwd else '뒤로'} · 어림 {t:.1f} s")
+
+        def done(r):
+            self.say(f"빼기 {r} · 비용 {self.cost_here(*self.mover_xy())}")
+            then()
+        self.mover.go(Pose2D(p.x, p.y, to.yaw), "turn", stop=TURN_STOP,
+                      done=lambda r: self.mover.go(to, "straight", stop=ESCAPE_STOP, done=done))
+
+    def mover_xy(self):
+        p = self.mover.pose()
+        return (p.x, p.y) if p is not None else (0.0, 0.0)
 
     def final_turn(self):
         c = self.job["r"].chosen
