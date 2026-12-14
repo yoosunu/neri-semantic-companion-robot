@@ -9,5 +9,9 @@
 set -e
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 source /opt/ros/jazzy/setup.bash
+# 12-14: 실물 환경으로 못박음. VM 터미널이 sim/env.sh 를 물고 오면(도메인 42·LOCALHOST) Pi 가 안 보임 (그날 RViz 빈 화면)
+export ROS_DOMAIN_ID=0
+export ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET
+unset GZ_IP
 pkill -f "rviz2 -d" 2>/dev/null && sleep 1   # 떠 있던 RViz 는 끄고 새로 (지도 Reset 대신). 닫을 때 저장 안 함 → 설정 파일 그대로
 exec rviz2 -d "$REPO/config/robot.rviz"

@@ -53,7 +53,7 @@ behavior_server:                         # 복구 동작 (spin / backup) 도 기
 local_costmap:
   local_costmap:
     ros__parameters:
-      plugins: ["obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게
+      plugins: ["obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "tof_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게, 12-15 ToF 도 같은 자리
       whisker_layer:                     # 11-06 Whisker 2층: 부딪힘·끄덕임 자리 (nodes/navigation/whisker.py) — LiDAR 가 못 보는 것
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -88,6 +88,31 @@ local_costmap:
           min_obstacle_height: 0.0
           max_obstacle_height: 2.0
           expected_update_rate: 0.0
+      tof_layer:                         # 12-15 ToF (nodes/perception/tof_node.py) — 라이다(17.5 cm) 아래 낮은 것. 라이다가 못 지우게 따로 층
+        plugin: "nav2_costmap_2d::ObstacleLayer"   #   (같은 층이면 라이다 빔이 낮은 장애물 위를 지나가며 지움). 지우기 = ToF 바닥 칸 (/tof/clear)
+        enabled: true
+        footprint_clearing_enabled: false
+        observation_sources: tof tof_clear
+        tof:
+          topic: /tof/points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 1.5
+          obstacle_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 0.35
+          expected_update_rate: 0.0
+        tof_clear:
+          topic: /tof/clear
+          data_type: "PointCloud2"
+          marking: false
+          clearing: true
+          raytrace_max_range: 1.5
+          raytrace_min_range: 0.0
+          min_obstacle_height: -0.2        # 바닥 점 (센서 아래) 도 받게
+          max_obstacle_height: 0.35
+          expected_update_rate: 0.0
       whisker_inflation:                 # 11-11 Jasper: 위스커 표시만 얇게 부풀림 (25 cm 로 부풀리면 15 cm 선이 폭 65 cm 덩어리 → 크게 돌아감).
         plugin: "nav2_costmap_2d::InflationLayer"   # 순서: LiDAR → 부풀리기 20 cm → 위스커 → 이것 10 cm. 더 큰 값과 겹치면 큰 값 유지
         inflation_radius: 0.12           #   11-11 10 → 12 cm = 몸 반폭 (표시 옆을 몸이 닿지 않고 긁듯이)
@@ -105,7 +130,7 @@ local_costmap:
 global_costmap:
   global_costmap:
     ros__parameters:
-      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게
+      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "tof_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게, 12-15 ToF 도 같은 자리
       whisker_layer:                     # 11-06 Whisker 2층: 부딪힘·끄덕임 자리 (nodes/navigation/whisker.py) — LiDAR 가 못 보는 것
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -139,6 +164,31 @@ global_costmap:
           obstacle_min_range: 0.0
           min_obstacle_height: 0.0
           max_obstacle_height: 2.0
+          expected_update_rate: 0.0
+      tof_layer:                         # 12-15 ToF (nodes/perception/tof_node.py) — 라이다(17.5 cm) 아래 낮은 것. 라이다가 못 지우게 따로 층
+        plugin: "nav2_costmap_2d::ObstacleLayer"   #   (같은 층이면 라이다 빔이 낮은 장애물 위를 지나가며 지움). 지우기 = ToF 바닥 칸 (/tof/clear)
+        enabled: true
+        footprint_clearing_enabled: false
+        observation_sources: tof tof_clear
+        tof:
+          topic: /tof/points
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 1.5
+          obstacle_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 0.35
+          expected_update_rate: 0.0
+        tof_clear:
+          topic: /tof/clear
+          data_type: "PointCloud2"
+          marking: false
+          clearing: true
+          raytrace_max_range: 1.5
+          raytrace_min_range: 0.0
+          min_obstacle_height: -0.2        # 바닥 점 (센서 아래) 도 받게
+          max_obstacle_height: 0.35
           expected_update_rate: 0.0
       whisker_inflation:                 # 11-11 Jasper: 위스커 표시만 얇게 부풀림 (25 cm 로 부풀리면 15 cm 선이 폭 65 cm 덩어리 → 크게 돌아감).
         plugin: "nav2_costmap_2d::InflationLayer"   # 순서: LiDAR → 부풀리기 20 cm → 위스커 → 이것 10 cm. 더 큰 값과 겹치면 큰 값 유지

@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""tof_node — ToF (VL53L5CX 8×8) → 라이다 아래 낮은 장애물 점 → costmap. (12-15, Jasper 와 설계)
+
+읽는 법 (12-14 실물 표로 정함):
+  한 장 = 8×8 칸, 칸마다 "그 방향 몇 mm 에 뭔가". 칸 방향은 정해져 있으니 칸 하나 = 점 하나 (앞 x, 옆 y, 높이 z).
+  - 바닥 칸 (빈 바닥에서 바닥을 본 칸, 아래 세 줄): 바닥 기준표와 비교 → 기준보다 FLOOR_MARGIN 넘게 가까우면 장애물
+      (12-14: 각도 계산만으로는 세 번째 줄 바닥이 2 cm 뜸 = 칸이 바닥을 41~82 cm 로 길게 스쳐 가까운 끝을 냄 [추정].
+       칸마다 '빈 바닥이면 몇 mm' 를 저장해 두면 각도 오차·칸 모양이 기준표 안에 같이 들어감. 체중계 장면 대보기: 맞게 갈림)
+  - 나머지 칸: 거리 → 점 → 높이가 MIN_H ~ MAX_H (머리 높이) 이고 MAX_RANGE 안이면 장애물
+  - 상태가 5·9 아님 (표의 "--") = 센서가 못 믿겠다 = 모름 → 아무것도 안 함
+  - 튀는 값: 같은 칸이 2장 연속 장애물 (거리 차 CONFIRM_MM 안) 일 때만 내보냄
+내보냄 (프레임 tof_link = 센서 자리, base_footprint 기준 정적 TF 를 이 노드가 냄):
+  /tof/points  장애물 점 (costmap tof_layer 가 찍음)
+  /tof/clear   바닥 칸 중 "평소대로 바닥" 인 점 → costmap 이 센서→그 점 사이를 비움 (위 칸 광선으로는 안 비움: 낮은 장애물 위를 지나가니까)
+쓰는 곳: config/nav2_ugv02.yaml tof_layer (라이다가 못 지우는 따로 층). Nav2 가 알아서 피함. mover 몸 폭 띠는 다음.
+
+  [Pi] 바닥 기준표 (앞 1 m 비우고, 장착 바꾸면 다시):
+       source ~/scr_ws/install/setup.bash && ~/tof-venv/bin/python -u nodes/perception/tof_node.py --calibrate
+  [Pi] 실행: source ~/scr_ws/install/setup.bash && ~/tof-venv/bin/python -u nodes/perception/tof_node.py
+"""
+import argparse
+import json
+import math
+import os
+import signal
+import sys
+import time
+
+import numpy as np
+
+ROT = 3                   # np.rot90 횟수 (11-17 손 가리기: 위 = 위, 왼 = 로봇 왼쪽)
+VALID = (5, 9)            # target_status 믿는 값
+FOV = math.radians(45.0)  # 위아래·좌우 시야 (8 칸 → 칸당 5.6°)
+TOF_X = 0.13              # m, base_footprint → 센서 (앞판 정중앙. 차체 앞 끝 0.126 + 보드 ≈ 0.13, 줄자 확인 안 함)
+TOF_Z = 0.081             # m, 바닥 → 센서 (11-17 바닥 줄로 계산 8.1 / 7.8)
+FLOOR_ZONE_H = 0.04       # m, 기준표에서 이 높이 아래에 닿은 칸 = 바닥 칸
+FLOOR_MARGIN = 0.03       # m, 바닥 칸이 기준보다 이만큼 넘게 가까우면 장애물 (잠정: 12-14 체중계 9~14 cm 가까움, 빈 바닥 흔들림 재고 정할 것)
+MIN_H, MAX_H = 0.02, 0.30 # m, 바닥 아닌 칸: 이 높이 사이면 장애물 (0.30 ≈ 팬틸트 머리)
+MAX_RANGE = 1.2           # m, 이보다 먼 점은 안 씀 (칸이 굵어짐: 1 m 에서 ~10 cm)
+CONFIRM_MM = 50           # 2장 연속 같은 칸 거리 차 이 안이면 같은 것
+FLOOR_FILE = os.path.expanduser("~/scr_logs/tof_floor.json")
+
+
+def zone_angles():
+    """회전한 8×8 의 칸마다 (위아래 a, 좌우 b) rad. 위 줄 a > 0, 왼쪽 열 b > 0 (로봇 왼쪽 = +y)"""
+    step = FOV / 8
+    a = np.array([(3.5 - i) * step for i in range(8)])[:, None] * np.ones((1, 8))
+    b = np.ones((8, 1)) * np.array([(3.5 - j) * step for j in range(8)])[None, :]
+    return a, b
+
+
+def to_grid(dist, stat):
+    """라이브러리 출력 → 회전한 8×8 (m), 못 믿는 칸 nan"""
+    d = np.array(dist[:64], dtype=float).reshape(8, 8) / 1000.0
+    s = np.array(stat[:64]).reshape(8, 8)
+    d[~np.isin(s, VALID)] = np.nan
+    return np.rot90(d, ROT)
+
+
+def open_sensor(hz=15):
+    import vl53l5cx_ctypes as vl
+    print("ToF 켜는 중 (펌웨어 올림, 수 초)...", flush=True)
+    s = vl.VL53L5CX()
+    s.set_resolution(8 * 8)
+    s.set_ranging_frequency_hz(hz)
+    s.start_ranging()
+    return s
+
+
+def read(s):
+    if not s.data_ready():
+        return None
+    dt = s.get_data()
+    return to_grid(list(np.array(dt.distance_mm).flatten()), list(np.array(dt.target_status).flatten()))
+
+
+def calibrate(secs):
+    """빈 바닥 secs 초 → 칸마다 중앙값 → FLOOR_FILE"""
+    s = open_sensor()
+    stop = []
+    signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+    frames, t0 = [], time.time()
+    while not stop and time.time() - t0 < secs:
+        g = read(s)
+        if g is None:
+            time.sleep(0.005)
+            continue
+        frames.append(g)
+    s.stop_ranging()
+    stack = np.array(frames)
+    med = np.nanmedian(stack, axis=0)
+    spread = np.nanstd(stack, axis=0)
+    a, _ = zone_angles()
+    h = TOF_Z + med * np.tan(a)
+    floor = (h < FLOOR_ZONE_H) & ~np.isnan(med)
+    os.makedirs(os.path.dirname(FLOOR_FILE), exist_ok=True)
+    with open(FLOOR_FILE, "w") as f:
+        json.dump({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "frames": len(frames),
+                   "floor_m": [[None if (np.isnan(v) or not fl) else round(float(v), 4) for v, fl in zip(r, fr)]
+                               for r, fr in zip(med, floor)]}, f, indent=1)
+    print(f"{len(frames)} 장 ({len(frames) / max(secs, 1e-6):.1f} Hz). 바닥 칸 {int(floor.sum())}개 → {FLOOR_FILE}")
+    print("칸별 중앙값 cm (* = 바닥 칸) / 흔들림 std cm")
+    for r in range(8):
+        print(" ".join("   --" if np.isnan(med[r, c]) else f"{med[r, c] * 100:4.0f}{'*' if floor[r, c] else ' '}" for c in range(8))
+              + "   |  " + " ".join("  -" if np.isnan(spread[r, c]) else f"{spread[r, c] * 100:3.1f}" for c in range(8)))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="ToF → /tof/points, /tof/clear")
+    ap.add_argument("--calibrate", type=float, nargs="?", const=10.0, default=None, help="빈 바닥 기준표 (초, 기본 10)")
+    a, _ = ap.parse_known_args()                                        # --ros-args … 는 그대로 rclpy 로
+    if a.calibrate is not None:
+        return calibrate(a.calibrate)
+
+    import rclpy
+    from geometry_msgs.msg import TransformStamped
+    from rclpy.node import Node
+    from sensor_msgs.msg import PointCloud2
+    from sensor_msgs_py import point_cloud2
+    from std_msgs.msg import Header
+    from tf2_ros import StaticTransformBroadcaster
+
+    if not os.path.exists(FLOOR_FILE):
+        print(f"바닥 기준표 없음: {FLOOR_FILE} → 먼저 --calibrate")
+        return
+    fl = json.load(open(FLOOR_FILE))
+    base = np.array([[np.nan if v is None else v for v in r] for r in fl["floor_m"]])
+    za, zb = zone_angles()
+    tan_a, tan_b = np.tan(za), np.tan(zb)
+    is_floor = ~np.isnan(base)
+
+    rclpy.init()
+    node = Node("tof")
+    log = node.get_logger()
+    pub_pts = node.create_publisher(PointCloud2, "tof/points", 5)
+    pub_clr = node.create_publisher(PointCloud2, "tof/clear", 5)
+    tfb = StaticTransformBroadcaster(node)
+    t = TransformStamped()
+    t.header.stamp = node.get_clock().now().to_msg()
+    t.header.frame_id, t.child_frame_id = "base_footprint", "tof_link"
+    t.transform.translation.x, t.transform.translation.z = TOF_X, TOF_Z
+    t.transform.rotation.w = 1.0
+    tfb.sendTransform(t)
+    log.info(f"바닥 기준표 {fl['t']} ({fl['frames']} 장), 바닥 칸 {int(is_floor.sum())}개")
+
+    s = open_sensor()
+    state = {"prev": None, "n": 0, "obs": 0, "t": time.time()}
+
+    def tick():
+        g = read(s)
+        if g is None:
+            return
+        valid = ~np.isnan(g)
+        h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
+        near_floor = is_floor & valid & (g < base - FLOOR_MARGIN) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
+        free_floor = is_floor & valid & ~near_floor                      # 바닥 칸: 평소대로 바닥
+        body = ~is_floor & valid & (h > MIN_H) & (h < MAX_H) & (g < MAX_RANGE)
+        obs = near_floor | body
+        prev = state["prev"]                                             # 지난 장의 장애물 칸 거리 (아니면 nan)
+        if prev is None:
+            ok = np.zeros_like(obs)
+        else:
+            ok = obs & ~np.isnan(prev) & (np.abs(g - np.nan_to_num(prev, nan=-9.0)) < CONFIRM_MM / 1000.0)
+        state["prev"] = np.where(obs, g, np.nan)
+        hdr = Header(stamp=node.get_clock().now().to_msg(), frame_id="tof_link")
+        z_obs = np.maximum(g * tan_a, -TOF_Z + MIN_H + 0.01)            # 바닥 칸 장애물도 높이 ≥ 3 cm 로 (층 높이 필터 통과)
+        pts = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), float(z_obs[r, c])) for r, c in zip(*np.nonzero(ok))]
+        clr = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), -TOF_Z) for r, c in zip(*np.nonzero(free_floor))]
+        pub_pts.publish(point_cloud2.create_cloud_xyz32(hdr, pts))
+        pub_clr.publish(point_cloud2.create_cloud_xyz32(hdr, clr))
+        state["n"] += 1
+        state["obs"] += len(pts)
+        if time.time() - state["t"] >= 5.0:
+            near = [p[0] for p in pts]
+            log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
+                     + (f" · 가장 가까움 {min(near) * 100:.0f} cm" if near else ""))
+            state.update(n=0, obs=0, t=time.time())
+
+    node.create_timer(0.01, tick)
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        s.stop_ranging()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+if __name__ == "__main__":
+    main()
