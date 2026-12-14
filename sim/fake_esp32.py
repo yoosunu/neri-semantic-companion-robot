@@ -27,12 +27,15 @@ import rclpy
 import serial
 from geometry_msgs.msg import TwistStamped
 from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Imu
 from rclpy.node import Node
 
 WHEEL_LIMIT = 0.5        # m/s per wheel (UGV02 wiki)
 TRACK_WIDTH = 0.170      # m, 12-07: UGV02 실측 (브리지 track 0.170, scr_ugv02 Gazebo 모델과 같음). 예전 0.160 = TB3 burger
 GYRO_UNITS = 15.65        # 12-07: 진짜 보드 실측 (1 °/s = 15.65, 데이터시트 16.4 아님 — ugv02_protocol.hpp). 예전 16.4 면 시뮬 회전이 4.8 % 부풀었음
 GYRO_BIAS = -15          # raw gz at rest, like the real board (10-31: −14.8 … −15.0)
+IMU_FRESH = 0.5          # s, Gazebo IMU 가 이만큼 안 오면 예전처럼 바퀴 회전(/sim/odom)으로 자이로를 만듦
+IMU_GRACE = 10.0         # s, 시작하고 이만큼은 IMU 가 늦게 와도 경고 안 함 (12-14: 시작 2 s 에 경고가 찍혀 헷갈렸음)
 FIRMWARE_TIMEOUT = 3.0   # s (UGV02 wiki)
 BATTERY_START = 12.3     # V, full 3S pack
 
@@ -59,6 +62,14 @@ class FakeEsp32(Node):
         self.last_odom_t = None  # 12-07: 바퀴 거리는 Gazebo odom 시각(시뮬 시간)으로 쌓음
         self.battery = BATTERY_START
         self.create_subscription(Odometry, '/sim/odom', self.on_sim_odom, 10)
+        # 12-14: 자이로 = Gazebo IMU 센서 (몸이 실제로 돈 만큼). 예전엔 /sim/odom 회전 = 바퀴로 계산한 값이라
+        #   몸이 미끄러지거나 가구에 비벼도 "돌았다" → 탐색 한 판에 52° 어긋남, SLAM 이 못 따라가 지도 벽 두 겹 (실물은 10-31 부터 진짜 자이로)
+        self.imu_w = None
+        self.imu_t = 0.0
+        self.imu_warned = False
+        self.imu_ok_said = False
+        self.t_start = time.monotonic()
+        self.create_subscription(Imu, '/sim/imu', self.on_sim_imu, 50)
         self.create_timer(0.02, self.poll_serial)   # 50 Hz
         self.create_timer(0.05, self.drive)         # 20 Hz
         self.create_timer(0.01, self.send_feedback) # checks every 10 ms, sends every feedback_period
@@ -133,6 +144,22 @@ class FakeEsp32(Node):
             self.odr += (self.meas_v + self.meas_w * TRACK_WIDTH / 2.0) * dt
         self.last_odom_t = t
 
+    def on_sim_imu(self, msg):
+        self.imu_w = msg.angular_velocity.z
+        self.imu_t = time.monotonic()
+        if not self.imu_ok_said:
+            self.get_logger().info('/sim/imu 받음 → 자이로 = Gazebo IMU')
+            self.imu_ok_said = True
+
+    def gyro_w(self):
+        """자이로에 넣을 회전 속도 rad/s: Gazebo IMU (새것이면), 아니면 바퀴 회전"""
+        if self.imu_w is not None and time.monotonic() - self.imu_t < IMU_FRESH:
+            return self.imu_w
+        if not self.imu_warned and time.monotonic() - self.t_start > IMU_GRACE:
+            self.get_logger().warn('/sim/imu 없음 → 자이로를 바퀴 회전으로 만듦 (미끄러짐을 못 봄)')
+            self.imu_warned = True
+        return self.meas_w
+
     def send_feedback(self):
         now = time.monotonic()
         if not self.feedback_on:
@@ -155,7 +182,7 @@ class FakeEsp32(Node):
         # Real UGV02 format (measured 10-29/10-31): odl/odr cumulative cm (int), gz raw (GYRO_UNITS = 15.65 units = 1 °/s, 실측)
         # with a bias like the real board (−15) + noise, v in centivolts. Gyro = Gazebo's TRUE turn rate
         # (no slip), wheels = left/right speeds → the sim now has the same "wheels vs gyro" choice as the robot.
-        gz = round(math.degrees(self.meas_w) * GYRO_UNITS + GYRO_BIAS + random.gauss(0.0, 2.0))
+        gz = round(math.degrees(self.gyro_w()) * GYRO_UNITS + GYRO_BIAS + random.gauss(0.0, 2.0))   # 12-14: Gazebo IMU
         line = json.dumps({'T': 1001, 'L': round(left, 4), 'R': round(right, 4),
                            'ax': 0, 'ay': 0, 'az': 8500, 'gx': 0, 'gy': 0, 'gz': gz,
                            'odl': round(self.odl * 100), 'odr': round(self.odr * 100),

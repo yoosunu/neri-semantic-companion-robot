@@ -110,7 +110,8 @@ def generate_launch_description():
             # UGV02 mode: same config, only the ROS names of these entries change.
             with open(config, 'r') as f:
                 entries = yaml.safe_load(f)
-            renames = {'cmd_vel': '/sim/cmd_vel', 'odom': '/sim/odom', 'tf': '/sim/tf'}
+            # 12-14: imu 도 숨김. 브리지(v6)가 /imu 를 내므로 Gazebo IMU 와 겹쳤음. fake_esp32 가 /sim/imu 를 자이로로 씀
+            renames = {'cmd_vel': '/sim/cmd_vel', 'odom': '/sim/odom', 'tf': '/sim/tf', 'imu': '/sim/imu'}
             for name, new_name in renames.items():
                 hits = [e for e in entries if e.get('ros_topic_name', '').lstrip('/') == name]
                 if len(hits) != 1:
