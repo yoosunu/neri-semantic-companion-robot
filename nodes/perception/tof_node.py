@@ -34,9 +34,11 @@ FOV = math.radians(45.0)  # 위아래·좌우 시야 (8 칸 → 칸당 5.6°)
 TOF_X = 0.13              # m, base_footprint → 센서 (앞판 정중앙. 차체 앞 끝 0.126 + 보드 ≈ 0.13, 줄자 확인 안 함)
 TOF_Z = 0.081             # m, 바닥 → 센서 (11-17 바닥 줄로 계산 8.1 / 7.8)
 FLOOR_ZONE_H = 0.04       # m, 기준표에서 이 높이 아래에 닿은 칸 = 바닥 칸
-FLOOR_MARGIN = 0.03       # m, 바닥 칸이 기준보다 이만큼 넘게 가까우면 장애물 (잠정: 12-14 체중계 9~14 cm 가까움, 빈 바닥 흔들림 재고 정할 것)
+FLOOR_MARGIN = 0.03       # m, 바닥 칸이 기준보다 이만큼 넘게 가까우면 장애물 (12-14 체중계 9~14 cm 가까움)
+FLOOR_SIGMA = 3.0         #   단, 그 칸 흔들림(std) × 이것이 더 크면 그걸로 (12-15 기준표: 아래 줄 0.2~0.5 cm, 세 번째 줄 1.3~1.8 cm → ~5 cm)
+FLOOR_MAX_STD = 0.03      # m, 기준표에서 흔들림이 이보다 큰 칸은 바닥 칸 아님 (12-15: 다섯 번째 줄 40~80 cm = 먼 것과 바닥이 섞여 왔다 갔다)
 MIN_H, MAX_H = 0.02, 0.30 # m, 바닥 아닌 칸: 이 높이 사이면 장애물 (0.30 ≈ 팬틸트 머리)
-MAX_RANGE = 1.2           # m, 이보다 먼 점은 안 씀 (칸이 굵어짐: 1 m 에서 ~10 cm)
+MAX_RANGE = 1.0           # m, 이보다 먼 점은 안 씀 (칸이 굵어짐: 1 m 에서 ~10 cm. 12-15: 1.2 → 1.0, 1 m 넘는 위 칸 흔들림 29~63 cm)
 CONFIRM_MM = 50           # 2장 연속 같은 칸 거리 차 이 안이면 같은 것
 FLOOR_FILE = os.path.expanduser("~/scr_logs/tof_floor.json")
 
@@ -88,16 +90,19 @@ def calibrate(secs):
         frames.append(g)
     s.stop_ranging()
     stack = np.array(frames)
+    import warnings
+    warnings.simplefilter("ignore", RuntimeWarning)                    # 늘 "--" 인 칸 (중앙값 없음) 경고
     med = np.nanmedian(stack, axis=0)
     spread = np.nanstd(stack, axis=0)
     a, _ = zone_angles()
     h = TOF_Z + med * np.tan(a)
-    floor = (h < FLOOR_ZONE_H) & ~np.isnan(med)
+    floor = (h < FLOOR_ZONE_H) & ~np.isnan(med) & (np.nan_to_num(spread, nan=9.0) < FLOOR_MAX_STD)
     os.makedirs(os.path.dirname(FLOOR_FILE), exist_ok=True)
     with open(FLOOR_FILE, "w") as f:
         json.dump({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "frames": len(frames),
                    "floor_m": [[None if (np.isnan(v) or not fl) else round(float(v), 4) for v, fl in zip(r, fr)]
-                               for r, fr in zip(med, floor)]}, f, indent=1)
+                               for r, fr in zip(med, floor)],
+                   "std_m": [[None if np.isnan(v) else round(float(v), 4) for v in r] for r in spread]}, f, indent=1)
     print(f"{len(frames)} 장 ({len(frames) / max(secs, 1e-6):.1f} Hz). 바닥 칸 {int(floor.sum())}개 → {FLOOR_FILE}")
     print("칸별 중앙값 cm (* = 바닥 칸) / 흔들림 std cm")
     for r in range(8):
@@ -125,6 +130,8 @@ def main():
         return
     fl = json.load(open(FLOOR_FILE))
     base = np.array([[np.nan if v is None else v for v in r] for r in fl["floor_m"]])
+    std = np.array([[0.0 if v is None else v for v in r] for r in fl.get("std_m", [[None] * 8] * 8)])
+    margin = np.maximum(FLOOR_MARGIN, FLOOR_SIGMA * std)               # 칸마다 "얼마나 가까워야 장애물"
     za, zb = zone_angles()
     tan_a, tan_b = np.tan(za), np.tan(zb)
     is_floor = ~np.isnan(base)
@@ -141,7 +148,8 @@ def main():
     t.transform.translation.x, t.transform.translation.z = TOF_X, TOF_Z
     t.transform.rotation.w = 1.0
     tfb.sendTransform(t)
-    log.info(f"바닥 기준표 {fl['t']} ({fl['frames']} 장), 바닥 칸 {int(is_floor.sum())}개")
+    log.info(f"바닥 기준표 {fl['t']} ({fl['frames']} 장), 바닥 칸 {int(is_floor.sum())}개, "
+             f"가까움 기준 {np.nanmin(np.where(is_floor, margin, np.nan)) * 100:.1f}~{np.nanmax(np.where(is_floor, margin, np.nan)) * 100:.1f} cm")
 
     s = open_sensor()
     state = {"prev": None, "n": 0, "obs": 0, "t": time.time()}
@@ -152,7 +160,7 @@ def main():
             return
         valid = ~np.isnan(g)
         h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
-        near_floor = is_floor & valid & (g < base - FLOOR_MARGIN) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
+        near_floor = is_floor & valid & (g < base - margin) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
         free_floor = is_floor & valid & ~near_floor                      # 바닥 칸: 평소대로 바닥
         body = ~is_floor & valid & (h > MIN_H) & (h < MAX_H) & (g < MAX_RANGE)
         obs = near_floor | body
