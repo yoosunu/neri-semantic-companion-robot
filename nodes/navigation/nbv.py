@@ -38,6 +38,10 @@ class P:
     no_revisit: float = 0.15             # 이미 서 봤던 자리 이 거리 안은 후보에서 뺌 (같은 자리에서 다시 봐도 새로 보이는 건 없음)
     min_dist: float = 0.0                # m, 걸어가는 길이 이보다 짧은 분신은 안 고름. 시험대(순간이동) 0,
                                          #   step 은 0.30 (12-10: Nav2 도착 기준 0.20 m → 25 cm 앞을 고르니 8 cm 가고 "도착")
+    turn_cost: bool = True               # 걸어가는 길에 "도는 데 걸리는 시간"도 더함 (12-11: 도착해서 뒤돌기 115° 4.4 s)
+    v: float = 0.08                      # m/s, 직진 속도 (실물 Nav2 vx). 시뮬은 v·w 둘 다 2배라 비율 같음
+    w: float = 0.25                      # rad/s, 제자리 회전 속도 (실물 Nav2 wz)
+                                         #   도는 시간을 같은 시간 동안 걸을 수 있는 길로 바꿈: 회전각 × v/w (0.32 m/rad → 90° ≈ 0.50 m)
 
 
 
@@ -181,9 +185,26 @@ def paint_scan(grid, info, x, y, yaw, ranges, angle_min, angle_inc, range_min, r
     return int((grid != UNKNOWN).sum()) - before
 
 
-def utility(g, d, p):
-    """이득 × (1 − discount)^거리. 예: discount 0.45, 2 m 떨어진 4 m² → 4 × 0.55² = 1.21"""
-    return g * (1.0 - p.discount) ** d
+def wrap(a):
+    return math.atan2(math.sin(a), math.cos(a))
+
+
+def turn_need(x0, y0, yaw0, x, y, yaw):
+    """총 회전각 (rad) = 지금 → 가는 방향 + 가는 방향 → 도착 뒤 고른 방향. yaw0 None 이면 0 (모름)
+    가는 방향 = 직선 방향으로 어림 (Nav2 길은 휘지만 첫 회전은 대략 이쪽). 아주 가까우면 제자리에서 고른 방향으로만"""
+    if yaw0 is None:
+        return 0.0
+    if math.hypot(x - x0, y - y0) < 0.05:
+        return abs(wrap(yaw - yaw0))
+    b = math.atan2(y - y0, x - x0)
+    return abs(wrap(b - yaw0)) + abs(wrap(yaw - b))
+
+
+def utility(g, d, p, rot=0.0):
+    """이득 × (1 − discount)^(거리 + 회전을 길로 바꾼 것). 예: discount 0.45, 2 m 떨어진 4 m² → 4 × 0.55² = 1.21
+    회전 비용 (12-11): 90° 돌기 = 0.5 m 더 걷기 (p.v / p.w). p.turn_cost False 면 거리만"""
+    eq = d + (rot * p.v / p.w if p.turn_cost else 0.0)
+    return g * (1.0 - p.discount) ** eq
 
 
 def pick(cands, p, visited=()):
@@ -241,8 +262,9 @@ def path_dist(safe, start):
 
 
 
-def candidates(known, info, robot, p, unseeable=None, allowed=None):
-    """분신 세우기: 서도 되는 칸(safe) 중 로봇에서 갈 수 있는 칸, p.cand_step 격자. allowed: 추가로 허락된 칸 (예: Nav2 비용지도 < 99)"""
+def candidates(known, info, robot, p, unseeable=None, allowed=None, yaw=None):
+    """분신 세우기: 서도 되는 칸(safe) 중 로봇에서 갈 수 있는 칸, p.cand_step 격자. allowed: 추가로 허락된 칸 (예: Nav2 비용지도 < 99)
+    yaw: 로봇의 지금 방향 (회전 비용용. None 이면 회전 안 셈)"""
     safe = safe_cells(known, info, p)
     if allowed is not None:
         safe &= allowed
@@ -255,9 +277,10 @@ def candidates(known, info, robot, p, unseeable=None, allowed=None):
             if not safe[r, c] or not np.isfinite(dist[r, c]):
                 continue
             x, y = to_xy(info, r, c)
-            g, yaw, ids = gain(known, info, x, y, p, unseeable)
+            g, cyaw, ids = gain(known, info, x, y, p, unseeable)
             d = float(dist[r, c])
-            out.append({"x": x, "y": y, "yaw": yaw, "gain": g, "dist": d, "util": utility(g, d, p), "ids": ids})
+            rot = turn_need(robot[0], robot[1], yaw, x, y, cyaw)
+            out.append({"x": x, "y": y, "yaw": cyaw, "gain": g, "dist": d, "turn": rot, "util": utility(g, d, p, rot), "ids": ids})
     return out
 
 

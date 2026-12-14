@@ -124,14 +124,15 @@ def run(truth, info, start, p, steps, out_dir, name):
     truth_known = float((truth != UNKNOWN).sum()) * info["res"] ** 2
     trail = [(start[0], start[1], 0.0)]
     new = reveal(known, truth, info, start[0], start[1], 0.0, p)
-    print(f"\n== {name}  (깎기 {p.discount:.0%}, 광선 {p.ray_range} m, 회색 {p.unknown_depth} m 까지, 사각 {math.degrees(p.blind):.0f}°, "
+    print(f"\n== {name}  (회전 비용 {'켬' if p.turn_cost else '끔'}, 깎기 {p.discount:.0%}, 광선 {p.ray_range} m, 회색 {p.unknown_depth} m 까지, 사각 {math.degrees(p.blind):.0f}°, "
           f"문턱 {p.min_gain} m², 걸음 대비 {p.min_rate} m²/m)")
     print(f"  출발 ({start[0]:+.2f}, {start[1]:+.2f}) 한 번 보고 {new:.2f} m² 앎")
-    print(f"  {'#':>2} {'자리':>16} {'방향':>5} {'거리':>5} {'예측':>6} {'실제':>6} {'아는넓이':>8} {'못봄+':>6}  후보(통과/전체)")
+    print(f"  {'#':>2} {'자리':>16} {'방향':>5} {'거리':>5} {'회전':>5} {'예측':>6} {'실제':>6} {'아는넓이':>8} {'못봄+':>6}  후보(통과/전체)")
     total = 0.0
+    total_rot = 0.0
     for s in range(1, steps + 1):
         unseeable = mem.unseeable(known, info)
-        cands = candidates(known, info, trail[-1][:2], p, unseeable)
+        cands = candidates(known, info, trail[-1][:2], p, unseeable, yaw=trail[-1][2])
         chosen = pick(cands, p, trail)
         for c in cands:                                                       # 그림에서 x 로 보이게 (문턱 미만 + 서 봤던 자리)
             if c is not chosen and any(math.hypot(c["x"] - v[0], c["y"] - v[1]) < p.no_revisit for v in trail):
@@ -141,7 +142,8 @@ def run(truth, info, start, p, steps, out_dir, name):
             pct = (known != UNKNOWN).sum() * info["res"] ** 2 / truth_known
             draw(out_dir / f"{name}_s{s:02d}_end.png", known, truth, info, cands, None, trail,
                  f"{name} #{s}: END - no spot with gain >= {p.min_gain} m2 - known {pct:.0%}", p, unseeable)
-            print(f"  {s:>2} 끝: 문턱 넘는 후보 없음 (후보 {len(cands)}개). 총 이동 {total:.2f} m")
+            print(f"  {s:>2} 끝: 문턱 넘는 후보 없음 (후보 {len(cands)}개). 총 이동 {total:.2f} m · 총 회전 {math.degrees(total_rot):.0f}° "
+                  f"· 걸린 시간(어림) {total / p.v + total_rot / p.w:.0f} s")
             return
         draw(out_dir / f"{name}_s{s:02d}.png", known, truth, info, cands, chosen, trail,
              f"{name} #{s}: pick ({chosen['x']:+.2f}, {chosen['y']:+.2f}) {math.degrees(chosen['yaw']):.0f} deg - "
@@ -149,11 +151,12 @@ def run(truth, info, start, p, steps, out_dir, name):
         actual = reveal(known, truth, info, chosen["x"], chosen["y"], chosen["yaw"], p)
         new_unseen = mem.learn(chosen["ids"], info, known.shape[1], known, info)
         total += chosen["dist"]
+        total_rot += chosen["turn"]
         trail.append((chosen["x"], chosen["y"], chosen["yaw"]))
         pct = (known != UNKNOWN).sum() * info["res"] ** 2 / truth_known
         print(f"  {s:>2} ({chosen['x']:+.2f}, {chosen['y']:+.2f}) {math.degrees(chosen['yaw']):5.0f}° "
-              f"{chosen['dist']:5.2f} {chosen['gain']:6.2f} {actual:6.2f} {pct:8.0%} {new_unseen * info['res'] ** 2:6.2f}  {n_pass}/{len(cands)}")
-    print(f"  ({steps} 발자국에서 멈춤. 총 이동 {total:.2f} m)")
+              f"{chosen['dist']:5.2f} {math.degrees(chosen['turn']):4.0f}° {chosen['gain']:6.2f} {actual:6.2f} {pct:8.0%} {new_unseen * info['res'] ** 2:6.2f}  {n_pass}/{len(cands)}")
+    print(f"  ({steps} 발자국에서 멈춤. 총 이동 {total:.2f} m · 총 회전 {math.degrees(total_rot):.0f}°)")
 
 
 def main():
@@ -167,6 +170,7 @@ def main():
     ap.add_argument("--min-gain", type=float, default=0.10)
     ap.add_argument("--depth", type=float, default=0.5, help="회색 안으로 몇 m 까지 셀지. 0 = 끝까지 (예전 방식)")
     ap.add_argument("--min-rate", type=float, default=0.1, help="걸음 대비 수확 m²/m 하한. 0 = 안 봄")
+    ap.add_argument("--turn", nargs="+", type=int, default=[1], help="회전 비용 1 켬 / 0 끔. 0 1 주면 둘 다 돌림")
     ap.add_argument("--out", default=str(REPO / "logs/lab/nbv"))
     a = ap.parse_args()
     truth, info = load_map(a.map)
@@ -174,9 +178,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     stem = Path(a.map).stem
     for d in a.discount:
-        p = P(discount=d, ray_range=a.range, blind=math.radians(a.blind), min_gain=a.min_gain,
-              unknown_depth=a.depth or None, min_rate=a.min_rate)
-        run(truth, info, tuple(a.start), p, a.steps, out, f"{stem}_d{round(d * 100)}")
+        for t in a.turn:
+            p = P(discount=d, ray_range=a.range, blind=math.radians(a.blind), min_gain=a.min_gain,
+                  unknown_depth=a.depth or None, min_rate=a.min_rate, turn_cost=bool(t))
+            run(truth, info, tuple(a.start), p, a.steps, out, f"{stem}_d{round(d * 100)}_t{t}")
     print(f"\n그림: {out}/")
 
 

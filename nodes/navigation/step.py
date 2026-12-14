@@ -247,7 +247,7 @@ class Stepper:
         if self.debug:
             self.dump(grid, info, allowed, pose)
         body_grid, allowed = clear_body(grid, info, allowed, pose)           # 분신 세우기·보고는 몸 자리를 비운 지도로
-        cands = nbv.candidates(body_grid, info, (pose.x, pose.y), self.p, unseeable, allowed)
+        cands = nbv.candidates(body_grid, info, (pose.x, pose.y), self.p, unseeable, allowed, yaw=pose.yaw)
         chosen = nbv.pick(cands, self.p, self.trail)
         n_pass = sum(c["gain"] >= self.p.min_gain for c in cands)
         r = StepResult(self.n, n_cands=len(cands), n_pass=n_pass, known=known_area(grid, info), t_think=self.clock() - t0)
@@ -257,7 +257,7 @@ class Stepper:
         r.reason = "picked"
         r.chosen = {k: chosen[k] for k in ("x", "y", "yaw", "gain", "dist", "util")}
         self.say(f"#{self.n} 분신 {len(cands)}개 중 ({chosen['x']:+.2f}, {chosen['y']:+.2f}) {math.degrees(chosen['yaw']):.0f}° "
-                 f"보고 {chosen['gain']:.2f} m² · 길 {chosen['dist']:.2f} m → 감")
+                 f"보고 {chosen['gain']:.2f} m² · 길 {chosen['dist']:.2f} m · 회전 {math.degrees(chosen['turn']):.0f}° → 감")
         self.job = {"r": r, "done": done, "ids": chosen["ids"], "info": info, "w": grid.shape[1],
                     "known0": known_area(grid, info), "t_go": self.clock(), "settle_since": None, "scan_n0": 0}
         self.mover.go(Pose2D(chosen["x"], chosen["y"], chosen["yaw"]), "nav2", stop=MOVE_STOP, done=self.on_moved)
@@ -275,13 +275,9 @@ class Stepper:
         pose = self.mover.pose()
         if pose is None or math.hypot(c["x"] - pose.x, c["y"] - pose.y) <= APPROACH_MIN:
             return self.final_turn()
-        b = math.atan2(c["y"] - pose.y, c["x"] - pose.x)                   # 목표 쪽 방향
-        back = math.atan2(math.sin(b + math.pi), math.cos(b + math.pi))     # 반대 (뒤로 다가가기)
-        turn = lambda a1, a2: abs(math.atan2(math.sin(a2 - a1), math.cos(a2 - a1)))
-        # 앞으로든 뒤로든, "지금 → 다가갈 방향" + "다가간 뒤 → 고른 방향" 돌기 합이 작은 쪽
-        # (12-10: 지금 덜 도는 쪽만 봤더니 다가간 뒤 124° 를 4.7 s 동안 돎)
-        cost = lambda line: turn(pose.yaw, line) + turn(line, c["yaw"])
-        j["line"] = b if cost(b) <= cost(back) else back
+        # 앞으로만 다가감 (12-11 규칙: 후진은 우리가 운전대를 뺏어서 지나온 길로 갈 때만 — 집 들어가기 등).
+        #   12-10 판은 "앞/뒤 중 덜 도는 쪽" 이라 20 cm 까지 후진할 수 있었음 → 뺌. 도는 양은 고를 때 회전 비용으로 셈
+        j["line"] = math.atan2(c["y"] - pose.y, c["x"] - pose.x)           # 목표 쪽 방향
         self.mover.go(Pose2D(pose.x, pose.y, j["line"]), "turn", stop=TURN_STOP, done=self.on_line_turned)
 
     def on_line_turned(self, res):
