@@ -45,10 +45,16 @@ UNDOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0)            # 나오
 DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0)    # 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
 START_TOL, START_YAW_TOL = 0.10, math.radians(10)                       # 처음 자리가 집 (0,0,0) 인지
 OPEN_COST = 30                                                           # 전역 비용지도 (0~100) 이 미만 = 트인 칸 (대기 자리)
-DOCK_TURN_AT = 1.0                                                       # m, 집에서 이만큼 앞에서 돌아 후진 (12-15 Jasper)
+DOCK_TURN_AT = 1.0                                                       # m, 대기 자리 찾기 시작점 (나오기·들어가기 좋은 자리는 이보다 바깥)
+TURN_MIN, TURN_MARGIN = 0.30, 0.03                                       # m, 돌 자리 찾기: 집에서 이만큼부터, 몸이 돌 원 여유 이 이상
+                                                                         #   12-16 Jasper: "1 m 고정 말고 분신으로 돌아도 되는 자리. 가까운 쪽부터, 안 되면 넘어도"
+                                                                         #   12-15 실물: 1.00 m = 침대 끝 다리 옆 (여유 −4 cm) → 멈춤. 지도로 재 보니 0.30~0.65 m +6~24 cm
 WAIT_FROM, WAIT_TO, WAIT_STEP = DOCK_TURN_AT, 3.0, 0.05                  # m, 집 축 위에서 대기 자리 찾는 범위
                                                                          #   12-15 시뮬: 0.30 부터 찾았더니 주머니 안(비용 0)이 잡혀 Nav2 가 주머니까지 운전
                                                                          #   → 회전 자리보다 안쪽은 안 봄. 매번 같은 동작 (앞 직진 → 1 m 앞에서 회전 → 후진)
+LOOK_MAX = 1.0                                                           # 둘러보기 자리: 걸어가는 길 이 안 (12-16 Jasper: 1.5 도 길다, 엉뚱한 데서 시작 금지)
+LOOK_HERE = 0.10                                                         # 고른 자리가 이만큼 가까우면 그냥 여기서
+LOOK_TURNS, LOOK_PAUSE = 4, 2.0                                          # 처음 둘러보기: 90° × 4, 멈출 때마다 s (12-15 Jasper: 비전이 침대·발닦개를 먼저 칠하게)
 HOME_RUN_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0, front=0.20)   # 집 쪽으로 앞 직진: 몸 중심 20 cm 안에 점 → blocked
 
 
@@ -81,6 +87,7 @@ class Explore:
         total = sum(r.chosen.get("dist", 0.0) for r in self.results)
         marks = " · ".join(f"{k} {v:.1f} s" for k, v in self.times.items())
         self.say(f"요약 — 발자국 {len(self.results)} · 고른 길 합 {total:.2f} m · 아는 넓이 {known:.2f} m² · {marks}")
+        self.say(f"요약 — {self.st.tries.summary()}")
 
     # ------------------------------------------------------------------ 시작
     def start(self):
@@ -109,7 +116,59 @@ class Explore:
         self.mark("나오기")
         if not res.ok:
             return self.stop("못 나옴")
-        self.next_step()
+        self.go_look_spot()
+
+    # ------------------------------------------------------------------ 나오기 캡슐: 빼기 → 자리 고르기 → 가기 → 둘러보기
+    def go_look_spot(self):
+        c, n = self.st.look_spot(LOOK_MAX)
+        p = self.mv.pose()
+        if c is None or p is None:
+            self.say(f"② 둘러보기 자리: {LOOK_MAX:.1f} m 안에 돌 수 있는 분신 없음 → 여기서")
+            return self.look_around()
+        d = math.hypot(c["x"] - p.x, c["y"] - p.y)
+        self.say(f"② 둘러보기 자리: ({c['x']:+.2f}, {c['y']:+.2f}) 한 바퀴 보고 {c['gain']:.2f} m² · 길 {c['dist']:.2f} m (분신 {n}개)")
+        if d < LOOK_HERE:
+            return self.look_around()
+        self.st.leave(lambda: self.st.drive_to(Pose2D(c["x"], c["y"], None), MOVE_STOP, self.on_look_spot))
+
+    def on_look_spot(self, res):
+        self.say(f"둘러보기 자리 {res}")
+        self.mark("자리 가기")
+        if not res.ok:
+            self.say("못 감 → 지금 자리에서 둘러보기")
+        self.look_around()
+
+    # ------------------------------------------------------------------ 처음 둘러보기
+    def look_around(self):
+        """좋은 자리에서 제자리 한 바퀴 (90° × LOOK_TURNS, 멈출 때마다 LOOK_PAUSE). 몸이 돌 원이 안 들어가면 건너뜀"""
+        p = self.mv.pose()
+        if p is None or self.st.cost_msg is None:
+            return self.next_step()
+        grid, info = self.st.cost_grid()                                    # 사실 칸 (라이다·ToF·비전·위스커)
+        c = circle_clear(grid, info, p.x, p.y, unknown_wall=False)
+        if c < 0:
+            self.say(f"② 둘러보기 건너뜀: 돌 원 여유 {c * 100:+.1f} cm")
+            return self.next_step()
+        self.say(f"② 둘러보기: 제자리 {LOOK_TURNS} × 90°, 멈출 때 {LOOK_PAUSE:.0f} s (돌 원 여유 {c * 100:+.1f} cm)")
+        self.look_yaws = [p.yaw + math.pi / 2 * (k + 1) for k in range(LOOK_TURNS)]
+        self.look_xy = (p.x, p.y)
+        self.look_next()
+
+    def look_next(self, res=None):
+        if not self.look_yaws:
+            self.mark("둘러보기")
+            return self.next_step()
+        yaw = self.look_yaws.pop(0)
+        x, y = self.look_xy
+        self.mv.go(Pose2D(x, y, math.atan2(math.sin(yaw), math.cos(yaw))), "turn", stop=TURN_STOP, done=self.look_pause)
+
+    def look_pause(self, res):
+        t = {}
+
+        def go_on():
+            t["timer"].cancel()
+            self.look_next()
+        t["timer"] = self.node.create_timer(LOOK_PAUSE, go_on)
 
     # ------------------------------------------------------------------ 탐색
     def next_step(self):
@@ -120,7 +179,7 @@ class Explore:
         self.log.info("[step] " + r.line())
         if r.end or r.reason in ("no_map", "no_pose", "busy") or len(self.results) >= self.a.n:
             self.mark("탐색")
-            self.say(f"② 탐색 끝 ({r.reason}) → ③ 지도 저장")
+            self.say(f"③ 탐색 끝 ({r.reason}) → ④ 지도 저장")
             self.save_map()
             if self.a.no_dock:
                 return self.stop("--no-dock: 여기서 멈춤")
@@ -168,8 +227,8 @@ class Explore:
         self.wait, c = self.find_wait()
         if self.wait is None:
             return self.stop(f"집 축 위 {WAIT_FROM}~{WAIT_TO} m 에 트인 칸 없음 (비용 < {OPEN_COST})")
-        self.say(f"④ 들어가기: 대기 자리 ({self.wait.x:.2f}, 0) 비용 {c} → Nav2")
-        self.st.leave(lambda: self.mv.go(Pose2D(self.wait.x, 0.0, None), "nav2", stop=MOVE_STOP, done=self.on_near))   # 12-15 비싼 곳이면 먼저 빼기
+        self.say(f"⑤ 들어가기: 대기 자리 ({self.wait.x:.2f}, 0) 비용 {c} → Nav2")
+        self.st.leave(lambda: self.st.drive_to(Pose2D(self.wait.x, 0.0, None), MOVE_STOP, self.on_near))   # 12-15 비싼 곳이면 먼저 빼기, 12-16 가깝거나 뒤면 우리가
 
     def on_near(self, res):
         self.say(f"대기 자리 근처 {res}")
@@ -189,18 +248,32 @@ class Explore:
             return self.stop("대기 자리에 못 맞춤")
         self.at_wait()
 
+    def find_turn(self):
+        """돌 자리 = 집 축 위 TURN_MIN ~ 대기 자리, 집에서 가까운 쪽부터 몸이 돌 원 여유 ≥ TURN_MARGIN 인 첫 자리 (SLAM 지도, 분신 검사).
+        반환: (x, 여유, 잰 줄) 또는 (None, None, 잰 줄)"""
+        if not self.map_msg_ok():
+            return self.wait.x, None, "지도 없음"
+        grid, info = grid_of(self.st.map_msg)
+        seen = []
+        n = int(round((self.wait.x - TURN_MIN) / WAIT_STEP))
+        for k in range(n + 1):
+            x = min(TURN_MIN + k * WAIT_STEP, self.wait.x)
+            c = circle_clear(grid, info, x, 0.0)
+            seen.append(f"{x:.2f}:{c * 100:+.0f}")
+            if c >= TURN_MARGIN:
+                return x, c, " ".join(seen)
+        return None, None, " ".join(seen)
+
     def at_wait(self):
-        """대기 자리에 섬. 집에서 DOCK_TURN_AT 보다 가까우면 여기서 바로 돌아 후진, 멀면 집 쪽으로 앞 직진 먼저"""
-        if self.wait.x <= DOCK_TURN_AT + APPROACH_MIN:
-            self.turn_at = self.wait
-            return self.face_out()
-        self.turn_at = Pose2D(DOCK_TURN_AT, 0.0, 0.0)
-        if self.map_msg_ok():
-            grid, info = grid_of(self.st.map_msg)
-            c = circle_clear(grid, info, self.turn_at.x, self.turn_at.y)
-            self.say(f"회전 자리 ({self.turn_at.x:.2f}, 0) 돌기 여유 {c * 100:+.1f} cm")
-            if c < 0:
-                return self.stop("회전 자리가 좁음 — 집 앞 1 m 를 비워 주세요 (몸이 돌 원이 안 들어감)")
+        """대기 자리에 섬 → 돌 자리 찾기 → (대기 자리보다 안쪽이면) 집 쪽 보고 앞 직진 → 돌기 → 후진"""
+        x, c, seen = self.find_turn()
+        self.say(f"돌 자리 찾기 (x:여유 cm) {seen}")
+        if x is None:
+            return self.stop(f"집 축 {TURN_MIN:.2f}~{self.wait.x:.2f} m 에 몸이 돌 자리가 없음 — 집 앞을 비워 주세요")
+        self.turn_at = Pose2D(x, 0.0, 0.0)
+        self.say(f"여기서 돌면 되겠다: ({x:.2f}, 0) 여유 {'?' if c is None else f'{c * 100:+.1f}'} cm → 돌아서 후진 {x:.2f} m")
+        if x >= self.wait.x - APPROACH_MIN:
+            return self.face_out()                                          # 대기 자리에서 바로 돎
         self.mv.go(Pose2D(self.wait.x, 0.0, math.pi), "turn", stop=TURN_STOP, done=self.on_face_home)
 
     def map_msg_ok(self):
@@ -210,7 +283,7 @@ class Explore:
         self.say(f"집 쪽 보기 {res}")
         if not res.ok:
             return self.stop("집 쪽으로 못 돎")
-        self.say(f"⑤ 집 쪽으로 앞 직진 → ({self.turn_at.x:.2f}, 0)")
+        self.say(f"⑥ 집 쪽으로 앞 직진 → ({self.turn_at.x:.2f}, 0)")
         self.mv.go(Pose2D(self.turn_at.x, 0.0, math.pi), "straight", stop=HOME_RUN_STOP, done=self.on_at_turn)
 
     def on_at_turn(self, res):
@@ -226,7 +299,7 @@ class Explore:
         self.say(f"0° 보기 {res}")
         if not res.ok:
             return self.stop("0° 로 못 돎")
-        self.say("⑥ 집 축 그대로 후진 (방금 지나온 길)")
+        self.say("⑦ 집 축 그대로 후진 (방금 지나온 길)")
         self.mv.go(self.home, "straight", stop=DOCK_STOP, done=self.on_home)
 
     def on_home(self, res):

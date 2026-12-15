@@ -200,6 +200,52 @@ def turn_need(x0, y0, yaw0, x, y, yaw):
     return abs(wrap(b - yaw0)) + abs(wrap(yaw - b))
 
 
+class Tries:
+    """12-16 못 갔을 때 벌점 = "거기 갈 수 있을 확률" 어림 (휴리스틱 숫자표 대신 기대값: 점수 = 보고 × 깎기 × 확률).
+    지역 (반지름 radius) 마다 성공 s · 실패 f 를 셈:
+      한 번도 안 가 봄 → 1 / 실패만 1번 → 1/2 / 실패만 2번 이상 → 0 (이 지역 포기) / 성공이 있으면 (s+1)/(s+f+1)
+      실패 순간 ToF 가 앞에 장애물을 확신 (hard) → 0 (진짜 막힘, 한 번에 확정 — 일부러 확인하러 안 감)
+    0 이 아니면 다시 고를 수 있지만 거리 깎기 때문에 근처에 왔을 때만 골라짐 (일부러 찾아가지 않음)"""
+
+    def __init__(self, radius=0.30):
+        self.radius = radius
+        self.items = []                          # [{"x","y","s","f","hard","why"}]
+
+    def _near(self, x, y):
+        return [t for t in self.items if math.hypot(t["x"] - x, t["y"] - y) <= self.radius]
+
+    def record(self, x, y, ok, why="", hard=False):
+        near = self._near(x, y)
+        t = near[0] if near else None
+        if t is None:
+            t = {"x": x, "y": y, "s": 0, "f": 0, "hard": False, "why": ""}
+            self.items.append(t)
+        if ok:
+            t["s"] += 1
+        else:
+            t["f"] += 1
+            t["why"] = why
+            t["hard"] = t["hard"] or hard
+        return t
+
+    def chance(self, x, y):
+        near = self._near(x, y)
+        if not near:
+            return 1.0
+        if any(t["hard"] for t in near):
+            return 0.0
+        s = sum(t["s"] for t in near)
+        f = sum(t["f"] for t in near)
+        if s == 0:
+            return 1.0 if f == 0 else (0.5 if f == 1 else 0.0)
+        return (s + 1) / (s + f + 1)
+
+    def summary(self):
+        gone = [t for t in self.items if t["hard"] or (t["s"] == 0 and t["f"] >= 2)]
+        return (f"못 가는 곳 {len(gone)}곳" + ("" if not gone else " — " + ", ".join(
+            f"({t['x']:+.2f}, {t['y']:+.2f}) {t['why']}{' ToF' if t['hard'] else ''}" for t in gone)))
+
+
 def utility(g, d, p, rot=0.0):
     """이득 × (1 − discount)^(거리 + 회전을 길로 바꾼 것). 예: discount 0.45, 2 m 떨어진 4 m² → 4 × 0.55² = 1.21
     회전 비용 (12-11): 90° 돌기 = 0.5 m 더 걷기 (p.v / p.w). p.turn_cost False 면 거리만"""

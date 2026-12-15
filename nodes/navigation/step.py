@@ -26,7 +26,7 @@ import argparse
 import math
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -42,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nbv  # noqa: E402
 import wiggle  # noqa: E402
 from mover import LASER_X, LASER_YAW, Mover, Pose2D, Stop  # noqa: E402
-from sensor_msgs.msg import LaserScan  # noqa: E402
+from sensor_msgs.msg import LaserScan, PointCloud2  # noqa: E402
 
 SCANS_AFTER = 2          # 도착 뒤 이만큼 스캔을 받으면 ⑤ 끝 (10 Hz → 0.2 s). 첫 장은 멈추는 중일 수 있어서 2장
 SCAN_WAIT = 2.0          # s, 스캔이 안 오면 이만큼만 기다리고 넘어감
@@ -62,6 +62,13 @@ ESCAPE_STOP = Stop(tol=0.03, timeout=20.0, no_progress=6.0, front=0.0)   # 빼�
 ESCAPE_R = (0.10, 0.60, 0.05)      # m, 좋은 자리 찾기: 반지름 범위·간격 (12-15 Jasper: "앞으로만 말고, 후진처럼 좋은 자리로 빼기")
 ESCAPE_DIRS = 24                   # 방향 수 (15°)
 ESCAPE_V, ESCAPE_W = 0.08, 0.25    # m/s, rad/s — 고를 때 시간으로 셈 (실물 속도, nbv 회전 비용과 같은 생각)
+NEAR_GOAL = 0.60                   # m, 목표가 이 안이면 Nav2 대신 우리가 (돌고 → 직진)
+BEHIND = math.radians(90)          # 목표 쪽이 지금 방향에서 이만큼 넘게 돌아 있으면 먼저 우리가 돌고 Nav2 에
+                                   #   12-16: 실물 02:2x #2 — 34 cm 뒤쪽 목표에 MPPI 가 30 s 동안 회전 −0.02 rad/s 만 냄
+                                   #   (후진 금지 + 경로 점수 → "돌지 말자"). 브리지는 바닥선 20 % 미만 = 망설임 → 안 밂 (11-05 설계대로)
+                                   #   → Nav2 가 약한 그 경우에만 운전대를 뺏음. 우리 구간은 wiggle 몸 검사를 통과한 회전·직선만
+TOF_FRESH, TOF_AHEAD, TOF_MIN_PTS = 1.0, 0.50, 3   # s, m, 개 — 실패 순간 ToF 가 앞 50 cm 안에 점 3개 이상 (1 s 안) = 진짜 막힘
+NEAR_STOP = Stop(tol=0.03, timeout=30.0, no_progress=10.0, front=0.20)
 BODY_R = 0.15            # m, 로봇이 서 있는 자리 = 무조건 빈칸 (몸이 있는 곳에 장애물이 있을 리 없음. Nav2 의 footprint clearing 과 같은 생각)
                          #   12-10: 시뮬에서 팬틸트 머리가 로봇 바로 뒤 벽으로 찍혀 분신 0개였음
 
@@ -147,11 +154,14 @@ class Stepper:
         self.trail = []                          # 서 봤던 자리 [(x, y)] — 다시 고르지 않음
         self.n = 0
         self.job = None                          # 지금 발자국 기록 (dict)
+        self.tries = nbv.Tries()                 # 12-16 못 갔을 때 벌점 (지역마다 성공·실패)
+        self.tof_near, self.tof_t = 0, -1e9      # 12-16 마지막 ToF: 앞 TOF_AHEAD 안 점 개수, 받은 시각
         self.last_in = None                      # 12-15 마지막 다가가기: {"from": Nav2 가 멈춘 자리 (yaw = 다가간 방향), "end": (x, y)} → 빼기에 씀
         latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL, reliability=ReliabilityPolicy.RELIABLE)
         node.create_subscription(OccupancyGrid, "map", self.on_map, latched)
         node.create_subscription(OccupancyGrid, "global_costmap/costmap", lambda m: setattr(self, "cost_msg", m), latched)
         node.create_subscription(LaserScan, "scan", self.on_scan, 5)
+        node.create_subscription(PointCloud2, "tof/points", self.on_tof, 5)   # 시뮬엔 없음 → 늘 "ToF 깨끗"
         node.create_timer(0.1, self.settle_tick)
 
     # ------------------------------------------------------------------ 도구
@@ -235,6 +245,25 @@ class Stepper:
                  cost=cost if cost is not None else np.zeros(0),
                  info=np.array([info["res"], info["ox"], info["oy"]]), pose=np.array([pose.x, pose.y, pose.yaw]))
 
+    # ------------------------------------------------------------------ 둘러보기 자리 고르기
+    def look_spot(self, max_d):
+        """12-16 Jasper: 나오기 캡슐의 "좋은 자리" = 한 바퀴 돌면 회색을 제일 많이 보는 분신 (걸어가는 길 max_d 안, 돌 원 여유 ≥ 0).
+        탐색 점수와 같되 보고는 360° 전부 (어차피 한 바퀴 돎 → 뒤 사각·방향·회전 비용 없음). 반환: (분신, 후보 수) 또는 (None, 0)"""
+        pose = self.mover.pose()
+        if pose is None or self.map_msg is None or self.cost_msg is None:
+            return None, 0
+        grid, info = self.known_now()
+        unseeable = self.mem.unseeable(grid, info)
+        body_grid, allowed = clear_body(grid, info, self.allowed(grid, info), pose)
+        p = replace(self.p, blind=0.0, turn_cost=False)
+        cands = [c for c in nbv.candidates(body_grid, info, (pose.x, pose.y), p, unseeable, allowed)
+                 if c["dist"] <= max_d and self.tries.chance(c["x"], c["y"]) > 0.0]
+        cgrid, cinfo = self.cost_grid()
+        cands = [c for c in cands if wiggle.circle_clear(cgrid, cinfo, c["x"], c["y"], unknown_wall=False) >= 0.0]
+        if not cands:
+            return None, 0
+        return max(cands, key=lambda c: c["util"]), len(cands)
+
     # ------------------------------------------------------------------ ① 보기 + ② 고르기 + ③ 가기
     def step(self, done):
         self.n += 1
@@ -256,6 +285,16 @@ class Stepper:
             self.dump(grid, info, allowed, pose)
         body_grid, allowed = clear_body(grid, info, allowed, pose)           # 분신 세우기·보고는 몸 자리를 비운 지도로
         cands = nbv.candidates(body_grid, info, (pose.x, pose.y), self.p, unseeable, allowed, yaw=pose.yaw)
+        n_pen = 0
+        for c in cands:                                                     # 12-16 벌점: 갈 수 있을 확률을 곱함 (0 = 포기한 지역)
+            ch = self.tries.chance(c["x"], c["y"])
+            if ch < 1.0:
+                n_pen += 1
+                c["util"] *= ch
+                if ch == 0.0:
+                    c["gain"] = 0.0                                         # 문턱에서 떨어지게
+        if n_pen:
+            self.say(f"벌점 받은 분신 {n_pen}개 · {self.tries.summary()}")
         chosen = nbv.pick(cands, self.p, self.trail)
         n_pass = sum(c["gain"] >= self.p.min_gain for c in cands)
         r = StepResult(self.n, n_cands=len(cands), n_pass=n_pass, known=known_area(grid, info), t_think=self.clock() - t0)
@@ -269,7 +308,7 @@ class Stepper:
         self.job = {"r": r, "done": done, "ids": chosen["ids"], "info": info, "w": grid.shape[1],
                     "known0": known_area(grid, info), "t_go": self.clock(), "settle_since": None, "scan_n0": 0}
         to = Pose2D(chosen["x"], chosen["y"], chosen["yaw"])
-        self.leave(lambda: self.mover.go(to, "nav2", stop=MOVE_STOP, done=self.on_moved))   # 12-15: 비싼 곳이면 먼저 빠져나옴
+        self.leave(lambda: self.drive_to(to, MOVE_STOP, self.on_moved))    # 12-15: 비싼 곳이면 먼저 빠져나옴 → 12-16 가깝거나 뒤면 우리가
 
     # ------------------------------------------------------------------ ④ 결과 (가기 끝) → ⑤ 기다리기
     def on_moved(self, res):
@@ -278,8 +317,13 @@ class Stepper:
             return
         j["r"].move = res
         c = j["r"].chosen
-        self.trail.append((c["x"], c["y"]))                                # 못 갔어도 다시 고르지 않음 (못 갔을 때 v0)
-        if not res.ok:
+        if res.ok:
+            self.trail.append((c["x"], c["y"]))
+            self.tries.record(c["x"], c["y"], True)
+        else:                                                               # 12-16: 영영 버리지 않고 벌점 (ToF 가 막힘을 봤으면 확정)
+            hard = self.tof_blocked()
+            t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
+            self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
             return self.start_settle()
         pose = self.mover.pose()
         if pose is None or math.hypot(c["x"] - pose.x, c["y"] - pose.y) <= APPROACH_MIN:
@@ -395,6 +439,55 @@ class Stepper:
             then()
         self.mover.go(Pose2D(p.x, p.y, to.yaw), "turn", stop=TURN_STOP,
                       done=lambda r: self.mover.go(to, "straight", stop=ESCAPE_STOP, done=done))
+
+    def turn_ok(self, grid, info, p, head):
+        """p 에서 head 까지 제자리로 도는 동안 몸 여유가 지금보다 나빠지지 않나 (10° 마다 분신)"""
+        now_clear, _ = wiggle.body_clear(grid, info, p.x, p.y, p.yaw, unknown_wall=False)
+        floor = min(0.0, now_clear) - 0.005
+        d = math.atan2(math.sin(head - p.yaw), math.cos(head - p.yaw))
+        n = max(1, int(abs(d) / math.radians(10)))
+        return all(wiggle.body_clear(grid, info, p.x, p.y, p.yaw + d * i / n, unknown_wall=False)[0] >= floor
+                   for i in range(1, n + 1)), floor
+
+    def drive_to(self, to, stop, done):
+        """Nav2 로 보내되, Nav2 가 약한 경우만 우리가 (12-16 Jasper: "진짜 원인인 부분에서만 운전대를 뺏자")
+          가까움 (< NEAR_GOAL) + 도는 것·직선 둘 다 몸 검사 통과 → 우리가 돌고 직진 (Nav2 안 씀)
+          뒤쪽 (> BEHIND) + 도는 것 통과 → 우리가 그쪽을 보고 나서 Nav2
+          그 밖 / 검사 실패 → 그냥 Nav2"""
+        p = self.mover.pose()
+        if p is None or self.cost_msg is None:
+            return self.mover.go(to, "nav2", stop=stop, done=done)
+        dist = math.hypot(to.x - p.x, to.y - p.y)
+        head = math.atan2(to.y - p.y, to.x - p.x)
+        off = abs(math.atan2(math.sin(head - p.yaw), math.cos(head - p.yaw)))
+        if dist >= NEAR_GOAL and off <= BEHIND:
+            return self.mover.go(to, "nav2", stop=stop, done=done)
+        grid, info = self.cost_grid()
+        ok_turn, floor = self.turn_ok(grid, info, p, head)
+        if dist < NEAR_GOAL and ok_turn and wiggle.line_clear(grid, info, p.x, p.y, to.x, to.y, head, unknown_wall=False)[0] >= floor:
+            self.say(f"가까움 {dist:.2f} m · {math.degrees(off):.0f}° → Nav2 대신 우리가 돌고 직진")
+            line_to = Pose2D(to.x, to.y, head)
+            return self.mover.go(Pose2D(p.x, p.y, head), "turn", stop=TURN_STOP,
+                                 done=lambda r: self.mover.go(line_to, "straight", stop=NEAR_STOP, done=done))
+        if off > BEHIND and ok_turn:
+            self.say(f"목표가 뒤쪽 {math.degrees(off):.0f}° → 먼저 우리가 그쪽을 보고 Nav2")
+            return self.mover.go(Pose2D(p.x, p.y, head), "turn", stop=TURN_STOP,
+                                 done=lambda r: self.mover.go(to, "nav2", stop=stop, done=done))
+        self.say(f"가깝거나 뒤쪽인데 몸 검사 통과 못 함 (거리 {dist:.2f} m, {math.degrees(off):.0f}°) → 그냥 Nav2")
+        return self.mover.go(to, "nav2", stop=stop, done=done)
+
+    def on_tof(self, m):
+        try:
+            from sensor_msgs_py import point_cloud2
+            pts = point_cloud2.read_points_list(m, field_names=("x", "y", "z"))
+            self.tof_near = sum(1 for p in pts if p.x < TOF_AHEAD)
+            self.tof_t = self.clock()
+        except Exception:
+            pass
+
+    def tof_blocked(self):
+        """실패 순간 ToF 가 앞을 막고 있었나 (1 s 안의 장애물 점이 앞 50 cm 안에 3개 이상)"""
+        return self.clock() - self.tof_t < TOF_FRESH and self.tof_near >= TOF_MIN_PTS
 
     def mover_xy(self):
         p = self.mover.pose()
