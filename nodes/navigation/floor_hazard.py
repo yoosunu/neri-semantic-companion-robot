@@ -59,6 +59,9 @@ def apply(T, pts):
     return np.column_stack([x + pts[:, 0] * c - pts[:, 1] * s, y + pts[:, 0] * s + pts[:, 1] * c])
 
 
+DRIFT_CLEAR = False   # 12-16: map↔odom 이 바뀔 때 지역 costmap 지우기 (11-25). 끔 — 위 check_drift 참고
+
+
 class FloorHazard(Node):
     def __init__(self):
         super().__init__("floor_hazard")
@@ -286,7 +289,10 @@ class FloorHazard(Node):
         if d is not None:
             self.get_logger().info(f"HAZARD 지역 costmap 지움: map↔odom 어긋남 {d * 100:.1f} cm "
                                    f"(odom {To[0]:+.3f},{To[1]:+.3f},{math.degrees(To[2]):+.1f}°)")
-            self.clear_costmaps(local_only=True)
+            # 12-16 23:3x: 지우기 끔. 지역 costmap 통째로 지우면 ToF 층도 같이 지워짐 → 옆·뒤로 지나간 의자 다리 표시가 사라져 박음
+            #   (그 판 100 s 에 12 번 지움). 기록(보정 시간표)은 그대로 남김. 비전 점이 잠깐 어긋나 남는 쪽이 박는 쪽보다 안전
+            if DRIFT_CLEAR:
+                self.clear_costmaps(local_only=True)
 
     def on_clear(self, _):
         self.get_logger().info(f"HAZARD 지움: {self.H.clear()} 개, 가구 {self.F.clear()} 개 + 비용지도 초기화")

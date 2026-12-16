@@ -6,9 +6,12 @@ slam_toolbox:
     #   그 사이 위치 = odom 그대로. 카펫 헛바퀴(바퀴는 도는데 로봇은 제자리)에서 odom 이 "앞으로 갔다"고 쌓은 거짓 거리가
     #   그대로 지도 위 위치가 됨 → 가구 턱 너머(실제로 못 가는 곳)에 로봇이 있다고 판단 (11-05 23:04 탐색).
     #   15 cm / 11° 마다 보정 → 거짓이 15 cm 넘게 쌓이기 전에 LiDAR 가 바로잡음. 대가: SLAM 계산 ↑ (지금 ~4%)
-    # 12-16 Jasper: "11° / 15 cm 가 우리 병목이면 풀자" → 최대한 자주 (라이다 10 Hz 거의 전부). 부하·보정 보고 되돌릴지 결정.
-    #   이전: 0.15 / 0.2
-    minimum_travel_distance: 0.02
+    # 12-16 Jasper: "11° / 15 cm 가 우리 병목이면 풀자" → 정답 지도 기준 (tools/bench/truth_watch.py):
+    #   제자리 한 바퀴: 0.15/0.2 → SLAM 오차 9° (3 번 보정, 한 번 −15° 튐) / 0.02/0.035 → 0.9° (24 번)
+    #   그런데 실제 탐색 (23:31): 0.02 m 는 집 주머니(침대·벽 나란한 좁은 통로)에서 직진 1 m 에 13 cm 미끄러짐 → 40 s 에 36 cm, 16°.
+    #   통로에선 스캔을 앞뒤로 밀어도 비슷하게 겹침 → 자주 맞출수록 잘못이 쌓임. 직진은 odom 이 1 cm 로 정확 (shuttle).
+    #   → 거리는 예전 15 cm (odom 믿음), 회전만 2° 마다 (자이로 3 % 눈금 오차를 SLAM 이 잡음). 둘 중 하나 넘으면 맞춤
+    minimum_travel_distance: 0.15
     minimum_travel_heading: 0.035        # 2°
-    minimum_time_interval: 0.1           # 기본 0.5 s → 라이다 한 장마다 (10 Hz)
+    minimum_time_interval: 0.1           # 기본 0.5 s → 회전 중엔 라이다 한 장마다 (10 Hz)
     max_laser_range: 12.0                # [m] 기본 20 → RPLIDAR C1 사양 12 m (11-06 slam 경고 "exceeds the capabilities")

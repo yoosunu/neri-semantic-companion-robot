@@ -4,7 +4,7 @@
 정답 = 이미 저장된 지도 (예: ~/maps/room_1216b_1216_1905.yaml). 스캔 한 장마다 그 지도에 직접 맞춰 위치를 구함
 (odom 도 SLAM 도 안 믿음. 시작할 때 지도 전체에서 찾고, 그다음은 직전 자리 근처만).
 
-  python3 -u tools/bench/truth_watch.py ~/maps/room_1216b_1216_1905.yaml spin       # 제자리 한 바퀴
+  python3 -u tools/bench/truth_watch.py ~/maps/room_1216b_1216_1905.yaml spin       # 제자리 한 바퀴 (반시계, spinr = 시계)
   python3 -u tools/bench/truth_watch.py ~/maps/room_1216b_1216_1905.yaml shuttle    # 30 cm 앞 → 뒤
   python3 -u tools/bench/truth_watch.py ~/maps/room_1216b_1216_1905.yaml watch 30   # 안 움직이고 30 s 지켜봄 (손으로 돌려보기 등)
 
@@ -173,7 +173,7 @@ class Truth:
         self.pub = self.n.create_publisher(TwistStamped, "cmd_vel", 10)
         self.scan = None
         self.n.create_subscription(LaserScan, "scan", lambda m: setattr(self, "scan", m), qos_profile_sensor_data)
-        self.plan = {"spin": [(0.0, 0.25, 2 * math.pi / 0.25)],
+        self.plan = {"spin": [(0.0, 0.25, 2 * math.pi / 0.25)], "spinr": [(0.0, -0.25, 2 * math.pi / 0.25)],   # spinr = 시계 방향
                      "shuttle": [(0.07, 0.0, 0.30 / 0.07), (0.0, 0.0, 1.0), (-0.07, 0.0, 0.30 / 0.07)],
                      "watch": [(None, None, dur)]}[mode] + [(0.0, 0.0, 3.0)]
 
