@@ -52,12 +52,20 @@ from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from rclpy.utilities import remove_ros_args
-from sensor_msgs.msg import LaserScan
+from sensor_msgs.msg import LaserScan, PointCloud2
 from tf2_ros import Buffer, TransformListener
 
 STRAIGHT_V = 0.07        # m/s, 똑바로 가기 속도 (0.05 아래는 브리지가 톡톡 모드)
 TURN_W_MAX, TURN_W_MIN = 0.5, 0.15   # rad/s, 돌기 (0.13 아래는 브리지가 톡톡 모드)
 K_YAW, K_SIDE = 1.5, 3.0  # straight: 방향 오차·옆 밀림을 되돌리는 세기 (조정 대상)
+# 12-17 Jasper: 우리가 직접 하는 움직임에도 ToF 가 지켜야 함 (침대 안쪽으로 돌다가 박음 — 그땐 출발 전 wiggle 판단 뒤 눈 감고 돌았음).
+#   ToF 점 (tof_node, tof_link 기준, 장애물 점만) 이 몸이 지나갈 자리에 들어오면 멈추고 blocked_tof. 다음 행동은 부른 쪽이 정함.
+TOF_X = 0.13              # m, tof_link 위치 (base_footprint 앞 13 cm, tof_node 의 static TF 와 같게)
+BODY_FRONT, BODY_HALF_W = 0.14, 0.13   # m, 몸 앞면 (중심에서), 몸 반폭 (24 cm / 2 + 1 cm)
+TOF_STOP_D = 0.08         # m, 직진: 앞면에서 이 거리 안 몸 폭 띠에 점 → 멈춤 (0.07 m/s × ToF 늦음 ~0.35 s ≈ 2.5 cm + 여유)
+TOF_TURN_R = 0.21         # m, 회전: 몸 모서리가 쓰는 원 (반지름 0.19) + 2 cm 안 점 → 멈춤
+TOF_FRESH = 0.5           # s, 이보다 오래된 ToF 는 안 봄 (ToF 꺼져 있으면 예전처럼 동작)
+TOF_MIN_PTS = 2           # 점 이만큼 이상 (ToF 노드가 이미 2 장 연속 확인)
 K_TURN = 1.5             # turn: 남은 각도(rad) × 이것 = 회전 속도 (rad/s), TURN_W_MIN~MAX 로 자름
 CANCEL_WAIT = 15.0       # s, Nav2 에 취소를 보냈는데 답이 없으면 우리가 끝냄
 LASER_YAW, LASER_X = math.pi, 0.078   # URDF: 라이다 0° = 로봇 뒤, 차체 중심 앞 7.8 cm
@@ -77,6 +85,7 @@ class Stop:
     no_progress: float = 45.0    # s, 이 시간 동안
     progress_m: float = 0.05     # m, 이만큼도 못 다가가면 no_progress (turn 은 rad 로 봄)
     front: float = 0.0           # m, straight: 가는 쪽 이 거리 안에 점이 있으면 blocked (0 = 안 봄)
+    tof: bool = True             # straight(앞으로)·turn 중 ToF 가 몸 지나갈 자리에 점을 보면 blocked_tof (12-17)
 
 
 @dataclass
@@ -186,6 +195,8 @@ class Mover:
         self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
         self.cmd_pub = node.create_publisher(TwistStamped, "cmd_vel", 10)
         node.create_subscription(LaserScan, "scan", lambda m: setattr(self, "scan", m), 5)
+        self.tof_pts, self.tof_t = [], -1e9                 # ToF 장애물 점 (몸 기준 x, y), 받은 시각
+        node.create_subscription(PointCloud2, "tof/points", self.on_tof, 5)
         node.create_timer(0.1, self.tick)
 
     # ------------------------------------------------------------------ 바깥에서 쓰는 것
@@ -327,6 +338,22 @@ class Mover:
         end = self.pose()                          # 끝난 자리 → 결과 줄에 같이 찍음 (tf2_echo 안 봐도 되게)
         return self.report(j.done, Result(ok, reason, j.to, j.how, elapsed, left, end))
 
+
+    def on_tof(self, m):
+        try:
+            from sensor_msgs_py import point_cloud2
+            self.tof_pts = [(p[0] + TOF_X, p[1]) for p in point_cloud2.read_points_list(m, field_names=("x", "y"))]
+            self.tof_t = self.clock()
+        except Exception:
+            pass
+
+    def tof_hits(self, how):
+        """몸이 지나갈 자리의 ToF 점 수. straight = 앞면 앞 TOF_STOP_D 띠 (몸 폭), turn = 모서리 원 TOF_TURN_R 안"""
+        if self.clock() - self.tof_t > TOF_FRESH:
+            return 0
+        if how == "straight":
+            return sum(1 for x, y in self.tof_pts if BODY_FRONT < x < BODY_FRONT + TOF_STOP_D and abs(y) < BODY_HALF_W)
+        return sum(1 for x, y in self.tof_pts if math.hypot(x, y) < TOF_TURN_R)
 
     def nearest_ahead(self, sign): # for avoiding conflict by checking the nearest LiDAR point in front of the robot
         """가는 쪽(앞 sign=+1 / 뒤 −1) ±20° 안 가장 가까운 LiDAR 점까지 거리 (몸 중심 기준, m). 스캔 없으면 inf"""
@@ -518,6 +545,8 @@ class Mover:
         sign = 1.0 if along > 0 else -1.0
         if j.stop.front > 0 and self.nearest_ahead(sign) < j.stop.front:
             return self.finish("blocked", abs(along))
+        if j.stop.tof and sign > 0 and self.tof_hits("straight") >= TOF_MIN_PTS:     # 뒤는 ToF 가 못 봄
+            return self.finish("blocked_tof", abs(along))
 
         why = self.watchdog(j, abs(along))
         if why:
@@ -540,6 +569,8 @@ class Mover:
         why = self.watchdog(j, abs(err))
         if why:
             return self.finish(why, abs(err))
+        if j.stop.tof and self.tof_hits("turn") >= TOF_MIN_PTS:
+            return self.finish("blocked_tof", abs(err))
         speed = clamp(K_TURN * abs(err), TURN_W_MIN, TURN_W_MAX)   # 많이 남으면 빠르게, 거의 다 오면 느리게
         direction = 1.0 if err > 0 else -1.0                        # + = 왼쪽(반시계)
         self.drive(0.0, direction * speed)
