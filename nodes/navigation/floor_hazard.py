@@ -180,7 +180,7 @@ class FloorHazard(Node):
                 + (f" | 잘림 {cutw}" if cutw else "") + f" | 다리 {len(F.legs)}: {legs}")
         miss = getattr(F, "miss", "")                                   # 11-25 의자 1차 (기둥) 실패 이유
         if r is None:
-            self.get_logger().info(head + " | 영역 없음 (앞줄 다리 2 개를 한 장에서 같이 봐야 함 / 의자는 기둥 1 개 또는 접점)"
+            self.get_logger().info(head + " | 영역 없음 (앞줄 다리 2 개 필요 — 여러 장 합쳐도 30 cm 넘게 떨어진 다리 둘이 아직 없음 / 의자는 기둥 1 개 또는 접점)"
                                    + (f" | 1차 실패: {miss}" if miss else ""))
         elif r.get("round"):                                            # 11-25 의자: 1차 = 기둥 원, 2차 = 접점 + 끝 방향
             P, a = r["corners"], r.get("alt")

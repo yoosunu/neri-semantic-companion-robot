@@ -149,13 +149,20 @@ class WorldObjects:
         return events
 
     def look(self, q, sensor, ang, rng):
-        """센서 → 점 q 시선: 'hidden' (앞에 뭐가 있음) / 'clear' (시선이 q 너머까지 = 거기 없음) / 'none' (응답 없음)"""
+        """센서 → 점 q 시선: 'hit' (닻 거리에 맞은 빔 있음 = 아직 거기 있음) / 'hidden' (앞에 뭐가 있음) /
+        'clear' (그 방향 빔이 전부 q 너머까지 = 거기 없음) / 'none' (응답 없음)
+        12-17: 예전엔 너머로 간 빔이 "하나라도" 있으면 clear, 닻 거리에 맞은 빔은 안 셈. 가는 기둥(2~3 cm)은 1.1 m 에서
+          빔 1 개만 맞는 장면이 잦음 (돌면서 보면 더) → 덩어리(점 ≥ 2) 못 만듦 + 옆으로 빠진 빔 하나로 "비어 있음" → 1 s 뒤 지움.
+          재현: 의자 1.1 m 앞, 제자리 한 바퀴 → 12 s 만에 뺌. 11-27 의자 밀기 시험은 멈춰서 가까이라 늘 점 ≥ 2 였음"""
         rel = q - np.asarray(sensor, float)
         a0, r0 = math.atan2(rel[1], rel[0]), math.hypot(*rel)
         on = np.abs(wrap(ang - a0)) <= self.ray
-        if np.any(rng[on] < r0 - self.margin):
+        r = rng[on]
+        if np.any(np.abs(r - r0) <= self.margin):
+            return "hit"
+        if np.any(r < r0 - self.margin):
             return "hidden"
-        return "clear" if np.any(rng[on] > r0 + self.margin) else "none"
+        return "clear" if len(r) and np.all(r > r0 + self.margin) else "none"
 
     def update(self, o, m, sensor, ang, rng, t):
         n = len(o.local)
@@ -180,6 +187,9 @@ class WorldObjects:
         looks = [self.look(q, sensor, ang, rng) for q in o.anchors()]
         o.last = {"found": 0, "hidden": looks.count("hidden"), "clear": looks.count("clear")}
         o.lost_t = o.lost_t or t
+        if "hit" in looks:                                     # 덩어리는 못 만들었어도 닻 자리에 빔이 맞음 → 그대로 둠 (사건 없음)
+            o.clear_t = None
+            return []
         if "clear" in looks:                                   # 보여야 할 닻이 하나도 없고, 그 자리를 시선이 지나감
             o.clear_t = o.clear_t or t
             if o.state != MISSING and t - o.clear_t >= self.hold_s:

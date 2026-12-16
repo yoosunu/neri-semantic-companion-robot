@@ -101,6 +101,8 @@ class Furniture:
         self.legs = []          # [[x, y, 본 횟수, 지름]] odom
         self.views = []         # [(cam_xy, 왼쪽 각, 오른쪽 각 (rad, odom), 그 순간 스캔 odom N×2)]
         self.frame = None       # (a, u, n): 앞줄 한 점, 축, 깊이 방향 (로봇 반대쪽)
+        self.leg_cams = []      # legs 와 같은 순서: 그 다리를 본 카메라 자리들 (odom) — 여러 장 합치기용 (12-17)
+        self.frame_how = None   # "한 장" / "여러 장"
 
     def add_view(self, cam_xy, bearing, mask_floor, scan, robot_xy):
         """한 장: cam_xy 렌즈 위치, bearing (왼쪽 끝, 오른쪽 끝) rad (odom, 왼쪽 +; 마스크가 화면 끝에 잘린 쪽은 None —
@@ -112,12 +114,14 @@ class Furniture:
         for cx, cy, dia in leg_clusters(scan):
             if len(mf) and np.hypot(*(mf - [cx, cy]).T).min() <= self.match:
                 found.append((cx, cy))
-                for L in self.legs:
+                for k, L in enumerate(self.legs):
                     if math.hypot(L[0] - cx, L[1] - cy) < self.merge:
                         L[0] += (cx - L[0]) / (L[2] + 1); L[1] += (cy - L[1]) / (L[2] + 1); L[2] += 1; L[3] = max(L[3], dia)
+                        self.leg_cams[k].append(np.asarray(cam_xy, float))
                         break
                 else:
                     self.legs.append([cx, cy, 1, dia])
+                    self.leg_cams.append([np.asarray(cam_xy, float)])
         self.views.append((np.asarray(cam_xy, float), bearing[0], bearing[1], np.asarray(scan, float).reshape(-1, 2)))
         if self.frame is None and len(found) >= 2:                    # 앞줄 = 처음 두 다리를 같이 본 장면의 가까운 두 다리
             r = np.asarray(robot_xy, float)
@@ -128,8 +132,43 @@ class Furniture:
             n = np.array([-u[1], u[0]])
             if (r - a) @ n > 0:
                 n = -n
-            self.frame = (a, u, n)
+            self.frame, self.frame_how = (a, u, n), "한 장"
+        if self.frame is None and len(self.legs) >= 2:
+            self.frame_from_legs()
         return found
+
+    def frame_from_legs(self):
+        """12-17 Jasper: 한 장에 다리 둘을 같이 못 봐도 여러 장에서 본 다리를 쌓아서 앞줄을 정함.
+        (12-17 00:08 판: 집 근처는 좁아 침대가 늘 사진 끝에서 잘리고 한 장에 다리 1 개 → 침대를 끝까지 못 그림 → 침대 밑으로 들어가 박음)
+        다리는 LiDAR 로 확인됐고 odom 에서 합쳐지므로 장끼리 섞어도 됨. 앞줄 = 다리 쌍 중
+          · 간격 min_spacing ~ max_len (가까운 쌍 = 같은 다리 두 번 / 서랍 다리 등)
+          · 그 다리들을 본 카메라가 전부 선의 한쪽에 있음 (선 너머에서 본 장면이 있으면 앞줄이 아님)
+          · 다른 다리가 카메라 쪽으로 튀어나오지 않음 (그게 앞줄)
+          · 카메라에 가장 가까운 선"""
+        L = np.array([l[:2] for l in self.legs])
+        best = None
+        for i in range(len(L)):
+            for j in range(i + 1, len(L)):
+                dist = float(np.hypot(*(L[j] - L[i])))
+                if not (self.min_spacing <= dist <= self.max_len):
+                    continue
+                a, u = L[i], (L[j] - L[i]) / dist
+                n = np.array([-u[1], u[0]])
+                cams = np.array(self.leg_cams[i] + self.leg_cams[j])
+                side = (cams - a) @ n
+                if not (np.all(side < 0) or np.all(side > 0)):
+                    continue
+                if side.mean() > 0:                                  # 깊이 방향 = 카메라 반대쪽
+                    n = -n
+                    side = -side
+                d_other = np.delete((L - a) @ n, [i, j])
+                if len(d_other) and d_other.min() < -self.row_gap / 2:
+                    continue
+                score = float(np.mean(-side))
+                if best is None or score < best[0]:
+                    best = (score, a, u, n)
+        if best is not None:
+            self.frame, self.frame_how = (best[1], best[2], best[3]), "여러 장"
 
     def shape(self):
         """→ dict (corners 4×2 odom, 근거) 또는 None (앞줄 못 정함)"""
