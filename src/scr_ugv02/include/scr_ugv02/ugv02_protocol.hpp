@@ -21,10 +21,12 @@ namespace scr_ugv02
 // ---- unit conversions (measured 10-31) ----
 constexpr double kOdoMetersPerUnit = 0.01;    // odl/odr: 1 unit = 1 cm   (60 cm by tape → 61, 64)
 constexpr double kVoltsPerUnit = 0.01;        // v: centivolts            (1150 → 11.50 V)
-constexpr double kGyroUnitsPerDegS = 15.65;   // gx/gy/gz: 15.65 units = 1 °/s. Datasheet ±2000 °/s says 16.4, but on THIS board
-                                              // bridge v3 vs lidar truth (10-31): +184.3/+175.4, +88.6/+83.0, −91.1/−88.7
-                                              // → always ~4.8% short in both directions = scale, not bias. 16.4 / 1.048 = 15.65
-                                              // → residual +0.3 %, +1.8 %, −2.0 % (= lidar truth precision ±1-2°)
+constexpr double kGyroUnitsPerDegS = 16.4;    // gx/gy/gz: 16.4 units = 1 °/s (datasheet ±2000 °/s).
+                                              // 10-31: 15.65 로 바꿨었음 (회전만 겹쳐보는 라이다 측정, 몸이 밀리면 부정확) → 12-16 되돌림.
+                                              // 12-16 정답 지도에 스캔을 맞춘 값 (tools/bench/truth_watch.py, 15.65 일 때):
+                                              //   반시계 odom +356.8 / 실제 +346.5, 시계 odom −397.1 / 실제 −374.1
+                                              //   → 눈금 4.6 % 크게 읽음 (15.65 × 1.046 = 16.37 ≈ 16.4) + 돌 때 영점 약 −0.2 °/s 어긋남
+                                              //   영점은 상수로 못 잡음 → 나중에 SLAM 과 비교해 스스로 맞추기
 
 // Raw gyro units (bias already removed!) → rad/s.  + = counter-clockwise for gz.
 inline double gyro_to_rad_s(double raw_minus_bias)
