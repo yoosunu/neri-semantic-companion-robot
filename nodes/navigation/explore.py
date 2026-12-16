@@ -39,7 +39,7 @@ import nbv  # noqa: E402
 from mover import Mover, Pose2D, Stop, wrap  # noqa: E402
 from wiggle import circle_clear  # noqa: E402
 from step import (APPROACH_MIN, APPROACH_STOP, MOVE_STOP, STEP_MIN_DIST, TURN_STOP,  # noqa: E402
-                  Stepper, TeeLogger, grid_of, log_paths)
+                  Stepper, TeeLogger, grid_of, log_paths, step_params)
 
 UNDOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0)            # 나오기: 턱에서 10 s 못 가면 멈춤
 DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0)    # 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
@@ -116,6 +116,8 @@ class Explore:
         self.mark("나오기")
         if not res.ok:
             return self.stop("못 나옴")
+        if not self.a.look:                                                  # 12-16 Jasper: 기본 끔 (넓은 곳을 미리 알 수 없음 → 탐색이 꼼꼼히 닫는 쪽으로)
+            return self.next_step()
         self.go_look_spot()
 
     # ------------------------------------------------------------------ 나오기 캡슐: 빼기 → 자리 고르기 → 가기 → 둘러보기
@@ -177,7 +179,7 @@ class Explore:
     def on_step(self, r):
         self.results.append(r)
         self.log.info("[step] " + r.line())
-        if r.end or r.reason in ("no_map", "no_pose", "busy") or len(self.results) >= self.a.n:
+        if r.end or r.reason in ("no_map", "no_pose", "busy") or (self.a.n > 0 and len(self.results) >= self.a.n):
             self.mark("탐색")
             self.say(f"③ 탐색 끝 ({r.reason}) → ④ 지도 저장")
             self.save_map()
@@ -312,7 +314,8 @@ def main():
     ap = argparse.ArgumentParser(description="탐색 한 판: 나오기 → step 반복 → 지도 저장 → 들어가기")
     ap.add_argument("--out", type=float, default=1.40, help="집에서 앞으로 몇 m 나올지 (발닦개 중심 앞, 11-27 지도로 1.44)")
     ap.add_argument("--name", default="room", help="지도 이름 (~/maps/<이름>_<날짜시각>)")
-    ap.add_argument("--n", type=int, default=20, help="발자국 최대")
+    ap.add_argument("--n", type=int, default=0, help="발자국 최대 (0 = 끝까지. 12-16 Jasper: 상한 말고 맴돌기를 없앨 것)")
+    ap.add_argument("--look", action="store_true", help="나온 뒤 둘러보기 (12-16 기본 끔)")
     ap.add_argument("--no-undock", action="store_true")
     ap.add_argument("--no-dock", action="store_true")
     ap.add_argument("--dock-only", action="store_true", help="지금 자리에서 들어가기만 (지도 원점 = 집이어야 함)")
@@ -325,7 +328,7 @@ def main():
     tee = TeeLogger(node.get_logger(), lambda: node.get_clock().now().nanoseconds * 1e-9, paths)
     node.get_logger = lambda: tee
     mv = Mover(node)
-    st = Stepper(node, mv, nbv.P(min_dist=STEP_MIN_DIST))
+    st = Stepper(node, mv, step_params())
     ex = Explore(node, mv, st, a)
     node.get_logger().info(f"[explore] 기록 파일: {paths[0]} — 지도·비용지도·스캔·위치 기다리는 중")
 

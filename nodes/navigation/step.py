@@ -46,7 +46,15 @@ from sensor_msgs.msg import LaserScan, PointCloud2  # noqa: E402
 
 SCANS_AFTER = 2          # 도착 뒤 이만큼 스캔을 받으면 ⑤ 끝 (10 Hz → 0.2 s). 첫 장은 멈추는 중일 수 있어서 2장
 SCAN_WAIT = 2.0          # s, 스캔이 안 오면 이만큼만 기다리고 넘어감
-STEP_MIN_DIST = 0.30     # m, step 의 nbv.P.min_dist (Nav2 도착 기준 0.20 m + 여유)
+STEP_MIN_DIST = 0.15     # m, step 의 nbv.P.min_dist. 12-16: 0.30 → 0.15 (= no_revisit). 가까운 건 drive_to 가 우리 운전으로 감
+ARRIVE_TOL = 0.15        # m, 12-16 Jasper "완료했는지 신경을 안 씀": 끝난 자리가 고른 분신에서 이보다 멀면 못 간 걸로 침 (벌점)
+
+
+def step_params():
+    """12-16 Jasper: 탐색은 "볼 수 있는 분신이 있는 회색" 이 남아 있으면 계속. 크기·걸음 대비로 끝내지 않음.
+    보이는 회색이 조금이라도 있으면 후보 (min_gain ≈ 0), 걸음 대비 수확은 거르지 않고 점수(거리 깎기)로 순서만.
+    맴돌기는 "모든 시도는 뭔가를 닫는다" 로 막음: 보면 닫힘 / 가서 안 보이면 못 봄으로 배움 / 못 가면 벌점."""
+    return nbv.P(min_dist=STEP_MIN_DIST, min_gain=1e-6, min_rate=0.0)
 VIEWS_KEEP = 30          # 우리가 직접 그릴 '도착 스캔' 몇 장까지 기억 (SLAM 이 아직 안 넣었을 수 있어서 매번 다시 그림)
 ALLOWED_COST = 99        # Nav2 전역 비용지도 이 이상인 칸에는 분신을 안 세움 (99 = 몸 닿음, 100 = 장애물·가구 semantic)
                          #   비용지도의 회색(−1)은 막지 않음: 12-10 시뮬에서 비용지도가 SLAM 지도보다 늦게 따라와
@@ -318,8 +326,7 @@ class Stepper:
         j["r"].move = res
         c = j["r"].chosen
         if res.ok:
-            self.trail.append((c["x"], c["y"]))
-            self.tries.record(c["x"], c["y"], True)
+            pass                                                            # 성공/실패는 다가가기까지 끝난 자리로 판단 (arrived)
         else:                                                               # 12-16: 영영 버리지 않고 벌점 (ToF 가 막힘을 봤으면 확정)
             hard = self.tof_blocked()
             t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
@@ -327,6 +334,7 @@ class Stepper:
             return self.start_settle()
         pose = self.mover.pose()
         if pose is None or math.hypot(c["x"] - pose.x, c["y"] - pose.y) <= APPROACH_MIN:
+            self.arrived()
             return self.final_turn()
         # 앞으로만 다가감 (12-11 규칙: 후진은 우리가 운전대를 뺏어서 지나온 길로 갈 때만 — 집 들어가기 등).
         #   12-10 판은 "앞/뒤 중 덜 도는 쪽" 이라 20 cm 까지 후진할 수 있었음 → 뺌. 도는 양은 고를 때 회전 비용으로 셈
@@ -351,7 +359,26 @@ class Stepper:
         if p is not None:
             fx, fy = j["in_from"]
             self.last_in = {"from": Pose2D(fx, fy, j["line"]), "end": (p.x, p.y)}
+        self.arrived()
         self.final_turn()
+
+    def arrived(self):
+        """12-16: 정말 거기 섰나. 끝난 자리 = 서 본 자리 (trail). 고른 분신에서 ARRIVE_TOL 넘게 멀면 실패로 벌점
+        (19:05·21:07 판: Nav2 가 30 cm 떨어진 데서 "도착" → 그대로 믿고 넘어감)"""
+        c = self.job["r"].chosen
+        p = self.mover.pose()
+        if p is None:
+            self.trail.append((c["x"], c["y"]))
+            return
+        self.trail.append((p.x, p.y))
+        d = math.hypot(c["x"] - p.x, c["y"] - p.y)
+        if d <= ARRIVE_TOL:
+            self.tries.record(c["x"], c["y"], True)
+            return
+        hard = self.tof_blocked()
+        t = self.tries.record(c["x"], c["y"], False, "far", hard)
+        self.say(f"분신에서 {d * 100:.0f} cm 떨어져 끝남 → 못 간 걸로 침{' (ToF 가 앞을 막음 → 확정 포기)' if hard else ''} · "
+                 f"이 지역 실패 {t['f']} 성공 {t['s']} (여기서 본 건 그대로 씀)")
 
     # ------------------------------------------------------------------ 12-15 빠져나오기 (Nav2 에 넘기기 전)
     def cost_here(self, x, y):
@@ -582,7 +609,7 @@ def main():
     ap.add_argument("--debug", nargs="?", const="logs/lab/step/debug", default=None,
                     help="분신 세우기 재료를 찍고 logs/lab/step/debug_NN.npz 로 남김")
     a = ap.parse_args(remove_ros_args(sys.argv)[1:])
-    p = nbv.P(min_dist=STEP_MIN_DIST)
+    p = step_params()
     if a.discount is not None:
         p.discount = a.discount
     if a.depth is not None:
