@@ -36,7 +36,12 @@ GROUPS = [  # (이름, 명령줄에 들어 있는 글자) — 위에서부터 �
     ("smoother", "smoother_server"), ("collision_monitor", "collision_monitor"), ("lifecycle", "lifecycle_manager"),
     ("waypoint", "waypoint_follower"), ("route", "route_server"), ("docking", "opennav_docking"),
     ("map_server", "map_server"),
-    ("tof", "tof_node"), ("heartbeat", "heartbeat.py"), ("ros_cli", "ros2"),
+    ("tof", "tof_node"),
+    # 12-16: 비전·세계 노드도 하나씩 (top 에서 floor_hazard·world_model 이 YOLO 보다 많이 먹음 → 주행 중 확인)
+    ("floor_hazard", "floor_hazard"), ("world_model", "world_model"), ("floor_perception", "floor_perception"),
+    ("yolo", "glance_node"), ("executive", "executive.py"), ("look", "look_at_person"), ("labels", "semantic_markers"),
+    ("camera", "camera_node"), ("bench", "tools/bench"),
+    ("heartbeat", "heartbeat.py"), ("ros_cli", "ros2"),
 ]
 TICK = os.sysconf("SC_CLK_TCK")
 
