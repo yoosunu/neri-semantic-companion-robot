@@ -22,6 +22,8 @@ done
 say "nav 준비 (${i} s)"
 # 12-16 Jasper: "부하가 자꾸 뒤통수 침 → 재는 도구를 늘 켜 두자". 10 s 마다 프로세스별 CPU → $LOGD/heartbeat.jsonl
 tmux new -d -s hb "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/system/heartbeat.py --period ${HB:-10}; exec bash'"
+# 12-17: SLAM 이 브리지를 가르침 (움직일 때 자이로 쏠림 배우기 → /gyro/motion_fix). 기록 $LOGD/gyro_$STAMP.log
+tmux new -d -s gyro "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/system/gyro_learner.py 2>&1 | tee -ia $LOGD/gyro_$STAMP.log; exec bash'"
 
 if [ "${WHISKER:-0}" = "0" ]; then
   pkill -f nodes/navigation/whisker.py; sleep 1

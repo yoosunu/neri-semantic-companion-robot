@@ -36,9 +36,11 @@
 """
 import argparse
 import functools
+import json
 import math
 import sys
 import traceback
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,7 +55,11 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import LaserScan, PointCloud2
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import icp  # noqa: E402
 
 STRAIGHT_V = 0.07        # m/s, 똑바로 가기 속도 (0.05 아래는 브리지가 톡톡 모드)
 TURN_W_MAX, TURN_W_MIN = 0.5, 0.15   # rad/s, 돌기 (0.13 아래는 브리지가 톡톡 모드)
@@ -65,6 +71,14 @@ BODY_FRONT, BODY_HALF_W = 0.14, 0.13   # m, 몸 앞면 (중심에서), 몸 반�
 TOF_STOP_D = 0.08         # m, 직진: 앞면에서 이 거리 안 몸 폭 띠에 점 → 멈춤 (0.07 m/s × ToF 늦음 ~0.35 s ≈ 2.5 cm + 여유)
 TOF_TURN_R = 0.21         # m, 회전: 몸 모서리가 쓰는 원 (반지름 0.19) + 2 cm 안 점 → 멈춤
 TOF_FRESH = 0.5           # s, 이보다 오래된 ToF 는 안 봄 (ToF 꺼져 있으면 예전처럼 동작)
+# 12-17 Jasper: "한 동작이 맞았나" 는 SLAM 을 기다리지 말고 직전·직후 스캔끼리 맞춰 (ICP) 바로 앎 → 남은 만큼 마저.
+#   지도 위 목표를 출발할 때 "이만큼 돌고/가라" 는 상대 명령으로 바꿔 두고, 끝났는지는 ICP 가 잰 실제 움직임으로 판단.
+ICP_TURN_TOL = math.radians(0.5)   # rad, 회전이 이보다 덜/더 됐으면 마저 (ICP 정밀도 ~0.3° — 더 조이면 잡음을 쫓음)
+ICP_ALONG_TOL = 0.01      # m, 직진 앞뒤가 이보다 틀리면 마저. 옆 밀림은 직진으로 못 고침 → 보고만
+ICP_FIXES = 2             # 마저 움직이기 최대 횟수
+ICP_SETTLE = 0.3          # s, 멈춘 뒤 이만큼 지나서 찍힌 스캔부터 "후"
+ICP_SCANS = 3             # "전"·"후" 장면 = 스캔 이만큼 중앙값
+ICP_REUSE = (0.005, math.radians(0.3))   # 직전 "후" 장면 뒤로 odom 이 이만큼도 안 움직였으면 그걸 "전" 으로 다시 씀 (안 기다림)
 TOF_MIN_PTS = 2           # 점 이만큼 이상 (ToF 노드가 이미 2 장 연속 확인)
 K_TURN = 1.5             # turn: 남은 각도(rad) × 이것 = 회전 속도 (rad/s), TURN_W_MIN~MAX 로 자름
 CANCEL_WAIT = 15.0       # s, Nav2 에 취소를 보냈는데 답이 없으면 우리가 끝냄
@@ -86,6 +100,7 @@ class Stop:
     progress_m: float = 0.05     # m, 이만큼도 못 다가가면 no_progress (turn 은 rad 로 봄)
     front: float = 0.0           # m, straight: 가는 쪽 이 거리 안에 점이 있으면 blocked (0 = 안 봄)
     tof: bool = True             # straight(앞으로)·turn 중 ToF 가 몸 지나갈 자리에 점을 보면 blocked_tof (12-17)
+    icp: bool = True             # straight·turn 끝에 ICP 로 실제 움직임을 재고 남은 만큼 마저 (12-17)
 
 
 @dataclass
@@ -97,9 +112,19 @@ class Result:
     elapsed: float = 0.0
     left: float = -1.0           # 남은 거리 m (turn 은 rad)
     end: "Pose2D" = None         # 끝난 자리 (모르면 None)
+    icp: object = None           # icp.Match: 출발 장면 대비 실제 움직임 (몸 기준). None = 안 잼
+    residual: tuple = None       # (앞뒤 m, 옆 m, 회전 rad): 명령한 상대 움직임 − ICP 가 잰 움직임. 마저 움직인 뒤 값
+    fixes: int = 0               # 마저 움직인 횟수
 
     def __str__(self):
         text = f"{self.how} → {self.reason} ({self.elapsed:.1f} s, 남은 {self.left:.2f})"
+        if self.icp is not None:
+            if self.icp.ok and self.residual is not None:
+                r = self.residual
+                text += (f" | ICP 남은 차이 앞뒤 {r[0] * 100:+.1f} cm 옆 {r[1] * 100:+.1f} cm 회전 {math.degrees(r[2]):+.2f}°"
+                         f" (마저 {self.fixes}번{', 모름: ' + '/'.join(self.icp.weak) if self.icp.weak else ''})")
+            else:
+                text += " | ICP 못 믿음"
         if self.end is None:
             return text
         text += f" | 끝 ({self.end.x:+.3f}, {self.end.y:+.3f}, {math.degrees(self.end.yaw):+.1f}°)"
@@ -130,6 +155,18 @@ class Job:
     handle: object = None        # nav2: Nav2 목표 손잡이 (받아지면 채움, 취소할 때 씀)
     cancel: str = None           # 취소 이유 (cancel() 이 채움)
     cancel_t: float = 0.0        # 취소 보낸 시각
+    # 12-17 ICP 검사 (straight / turn)
+    before: object = None        # "전" 장면 (몸 좌표 점). None 이고 icp 면 pre 단계에서 모음
+    o0: tuple = None             # 출발 때 odom 자세 (ICP 출발점 = odom 이 말한 움직임)
+    cmd: tuple = None            # 명령한 상대 움직임 (앞, 옆, 회전) — 출발 자세 기준
+    pre_since: float = None      # "전" 장면 기다리는 중 (시각)
+    verify_since: float = None   # 멈추고 "후" 장면 기다리는 중 (시각)
+    end_reason: str = None       # 움직임이 끝난 이유 (검사 뒤 보고할 것)
+    end_left: float = -1.0
+    fixes: int = 0
+    tol: float = None            # 마저 움직일 때의 도착 기준 (turn rad / straight m). None = stop 값
+    m: object = None             # 마지막 ICP 결과
+    move_t0: float = None        # 실제로 움직이기 시작한 시각 (자이로 배우기에 보낼 회전 시간)
 
 @dataclass
 class Pose2D:
@@ -194,7 +231,10 @@ class Mover:
         self.tf_listener = TransformListener(self.tf, node)
         self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
         self.cmd_pub = node.create_publisher(TwistStamped, "cmd_vel", 10)
-        node.create_subscription(LaserScan, "scan", lambda m: setattr(self, "scan", m), 5)
+        self.scans = deque(maxlen=8)                         # 최근 스캔 (ICP 장면용)
+        self.last_after = None                               # (odom 자세, 장면) — 직전 검사의 "후" (다음 "전" 으로 다시 씀)
+        node.create_subscription(LaserScan, "scan", self.on_scan, 5)
+        self.turn_pub = node.create_publisher(String, "gyro/turn_check", 10)   # 회전마다 odom vs ICP → gyro_learner (두 번째 선생님)
         self.tof_pts, self.tof_t = [], -1e9                 # ToF 장애물 점 (몸 기준 x, y), 받은 시각
         node.create_subscription(PointCloud2, "tof/points", self.on_tof, 5)
         node.create_timer(0.1, self.tick)
@@ -257,7 +297,29 @@ class Mover:
         # when failed with other reasons
         else:
             return self.finish("rejected", -1.0)
+        if stop.icp:
+            self.icp_setup(self.job, pose)
         return True
+
+    def icp_setup(self, j, pose):
+        """지도 위 목표 → 출발 자세 기준 상대 명령. "전" 장면: 직전 "후" 를 다시 쓰거나 (안 움직였으면), 새로 모음"""
+        yaw = j.to.yaw if j.to.yaw is not None else (j.line if j.line is not None else pose.yaw)
+        dx, dy = j.to.x - pose.x, j.to.y - pose.y
+        c, s = math.cos(-pose.yaw), math.sin(-pose.yaw)
+        if j.how == "turn":
+            j.cmd = (0.0, 0.0, wrap(j.to.yaw - pose.yaw))
+        else:
+            j.cmd = (c * dx - s * dy, s * dx + c * dy, wrap(yaw - pose.yaw))
+        j.o0 = self.odom_pose()
+        if j.o0 is None:
+            return
+        j.move_t0 = self.clock()
+        if self.last_after is not None:
+            o, P = self.last_after
+            if (math.hypot(j.o0[0] - o[0], j.o0[1] - o[1]) < ICP_REUSE[0] and abs(wrap(j.o0[2] - o[2])) < ICP_REUSE[1]):
+                j.before = P
+                return
+        j.pre_since = self.clock()                              # tick 이 장면을 모을 때까지 안 움직임 (~0.3 s)
 
     # when canceling the current movement, either by user or by watchdog
     def cancel(self, reason="canceled"):
@@ -328,6 +390,15 @@ class Mover:
 
     # finish the current job and report the result
     def finish(self, reason, left):
+        j = self.job
+        if (j is not None and j.how in ("straight", "turn") and j.stop.icp and j.before is not None
+                and j.verify_since is None and reason in ("arrived", "blocked", "blocked_tof")):
+            self.drive(0.0, 0.0)                                # 12-17: 멈추고 ICP 로 실제 움직임 재기 (tick_verify)
+            j.end_reason, j.end_left, j.verify_since = reason, left, self.clock()
+            return False
+        return self.finish_now(reason, left)
+
+    def finish_now(self, reason, left):
         j, self.job = self.job, None # j = the current job, self.job = None (finish and initialize)
 
         # if straight or turning, send velocity zero to stop
@@ -336,8 +407,33 @@ class Mover:
         ok = reason == "arrived"
         elapsed = self.clock() - j.t0
         end = self.pose()                          # 끝난 자리 → 결과 줄에 같이 찍음 (tf2_echo 안 봐도 되게)
-        return self.report(j.done, Result(ok, reason, j.to, j.how, elapsed, left, end))
+        res = None
+        if j.m is not None and j.m.ok and j.cmd is not None:
+            res = (j.cmd[0] - j.m.dx, j.cmd[1] - j.m.dy, wrap(j.cmd[2] - j.m.dth))
+        return self.report(j.done, Result(ok, reason, j.to, j.how, elapsed, left, end, j.m, res, j.fixes))
 
+
+    def on_scan(self, m):
+        self.scan = m
+        self.scans.append(m)
+
+    def odom_pose(self):
+        try:
+            t = self.tf.lookup_transform("odom", "base_footprint", Time())
+        except Exception:
+            return None
+        q = t.transform.rotation
+        return (t.transform.translation.x, t.transform.translation.y,
+                math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z)))
+
+    def scene(self, since):
+        """since 뒤에 찍힌 스캔 ICP_SCANS 장 → 몸 좌표 점. 아직 모자라면 None"""
+        ss = [m for m in self.scans if Time.from_msg(m.header.stamp).nanoseconds * 1e-9 > since]
+        if len(ss) < ICP_SCANS:
+            return None
+        ss = ss[-ICP_SCANS:]
+        r = icp.median_ranges([m.ranges for m in ss])
+        return icp.to_body(r, ss[0].angle_min, ss[0].angle_increment, LASER_X, LASER_YAW)
 
     def on_tof(self, m):
         try:
@@ -494,6 +590,18 @@ class Mover:
         # exception
         if not j: 
             return
+
+        # 12-17 ICP: 움직이기 전 "전" 장면 모으기 / 멈춘 뒤 "후" 장면으로 재기
+        if j.pre_since is not None:
+            P = self.scene(j.pre_since)
+            if P is None:
+                if self.clock() - j.pre_since > 2.0:            # 스캔이 안 옴 → ICP 없이 그냥 감
+                    j.pre_since, j.stop.icp = None, False
+                return
+            j.before, j.pre_since, j.o0 = P, None, self.odom_pose()
+            j.move_t0 = self.clock()
+        if j.verify_since is not None:
+            return self.tick_verify(j)
         
         # driver: nav2
         if j.how == "nav2":
@@ -539,7 +647,7 @@ class Mover:
         self.progress(j, abs(along))
 
         # within tolerance, finish with arrived
-        if abs(along) < j.stop.tol:
+        if abs(along) < (j.tol if j.tol is not None else j.stop.tol):
             return self.finish("arrived", abs(along))
 
         sign = 1.0 if along > 0 else -1.0
@@ -561,10 +669,53 @@ class Mover:
         w = clamp(w, -TURN_W_MAX, TURN_W_MAX)
         self.drive(sign * STRAIGHT_V, w)
 
+    def tick_verify(self, j):
+        """멈춘 뒤 ICP_SETTLE 지나 찍힌 스캔으로 "후" 장면 → 실제 움직임 → 남은 만큼 마저 (최대 ICP_FIXES) 또는 보고"""
+        P = self.scene(j.verify_since + ICP_SETTLE)
+        if P is None:
+            if self.clock() - j.verify_since > 3.0:
+                return self.finish_now(j.end_reason, j.end_left)
+            return
+        o = self.odom_pose()
+        if o is None or j.o0 is None:
+            return self.finish_now(j.end_reason, j.end_left)
+        dx, dy = o[0] - j.o0[0], o[1] - j.o0[1]
+        c, s = math.cos(-j.o0[2]), math.sin(-j.o0[2])
+        guess = (c * dx - s * dy, s * dx + c * dy, wrap(o[2] - j.o0[2]))   # odom 이 말한 움직임 = ICP 출발점
+        m = icp.match(j.before, P, guess)
+        j.m = m
+        self.last_after = (o, P)
+        if j.how == "turn" and j.fixes == 0 and m.ok and "회전" not in m.weak and j.move_t0 is not None:   # 첫 회전만 (마저 돌기는 짧아 잡음)
+            self.turn_pub.publish(String(data=json.dumps({"odom": guess[2], "icp": m.dth,
+                                                          "dur": j.verify_since - j.move_t0})))
+        if not m.ok or j.end_reason != "arrived" or j.fixes >= ICP_FIXES:
+            return self.finish_now(j.end_reason, j.end_left)
+        pose = self.pose()
+        if pose is None:
+            return self.finish_now(j.end_reason, j.end_left)
+        if j.how == "turn":
+            left = wrap(j.cmd[2] - m.dth)
+            if abs(left) <= ICP_TURN_TOL or "회전" in m.weak:
+                return self.finish_now("arrived", abs(left))
+            self.say(f"ICP: {math.degrees(m.dth):+.2f}° 돌았음 (명령 {math.degrees(j.cmd[2]):+.2f}°) → {math.degrees(left):+.2f}° 마저")
+            j.to = Pose2D(j.to.x, j.to.y, wrap(pose.yaw + left))
+            j.tol = ICP_TURN_TOL                                  # 0.15 rad/s × 0.1 s 틱 = 0.86° 씩 → 더 조이면 왔다 갔다
+        else:
+            ang = wrap(j.line - (j.start.yaw if j.start else pose.yaw)) if j.line is not None else 0.0
+            u = (math.cos(ang), math.sin(ang))                   # 직선 방향 (출발 몸 기준)
+            left = (j.cmd[0] - m.dx) * u[0] + (j.cmd[1] - m.dy) * u[1]
+            if abs(left) <= ICP_ALONG_TOL or "앞뒤" in m.weak:
+                return self.finish_now("arrived", abs(left))
+            self.say(f"ICP: 직선으로 {(m.dx * u[0] + m.dy * u[1]) * 100:+.1f} cm 감 → {left * 100:+.1f} cm 마저")
+            j.to = Pose2D(pose.x + left * math.cos(j.line), pose.y + left * math.sin(j.line), j.to.yaw)
+            j.tol = ICP_ALONG_TOL                                 # 0.07 m/s × 0.1 s 틱 = 7 mm 씩
+        j.fixes += 1
+        j.verify_since, j.best, j.best_t = None, None, self.clock()
+
     def tick_turn(self, j, pose):
         err = wrap(j.to.yaw - pose.yaw)
         self.progress(j, abs(err))
-        if abs(err) < j.stop.yaw_tol:
+        if abs(err) < (j.tol if j.tol is not None else j.stop.yaw_tol):
             return self.finish("arrived", abs(err))
         why = self.watchdog(j, abs(err))
         if why:

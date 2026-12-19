@@ -169,6 +169,13 @@ public:
         std::snprintf(json, sizeof(json), "{\"T\":132,\"IO4\":0,\"IO5\":%d}", v);
         serial_.write_line(json);
       });
+    // v9 (12-17, Claude): "움직일 때 자이로 치우침" 보정값 (rad/s) — nodes/system/gyro_learner.py 가 SLAM 과 비교해 배워서 보냄.
+    //   정지 영점(아래 ⑤)은 그대로 3 s 마다 재고, 이 값은 바퀴가 돌 때만 더함. 안 오면 0 (예전과 같음).
+    motion_fix_sub_ = create_subscription<std_msgs::msg::Float32>(
+      "gyro/motion_fix", 10,
+      [this](const std_msgs::msg::Float32::SharedPtr msg) {
+        motion_fix_ = std::clamp(static_cast<double>(msg->data), -kMotionFixMax, kMotionFixMax);
+      });
     // v8.3: OLED lines
     display_sub_ = create_subscription<std_msgs::msg::String>(
       "robot/display", 10,
@@ -569,6 +576,11 @@ private:
     // ② ★ Jasper: turn rate in rad/s (+ = counter-clockwise), from the gyro.
     // use gyro in turining
     w_ = scr_ugv02::gyro_to_rad_s(fb.gz - gyro_bias_);
+    // v9 (12-17, Claude): wheels turning → add the learned "moving" gyro offset (12-16: +0.25 °/s while motors run,
+    //   rest bias is fine — 6 min explore drifted 89°). Wheels exactly 0 = rest → nothing added.
+    if (std::abs(fb.left) >= 1e-3 || std::abs(fb.right) >= 1e-3) {
+      w_ += motion_fix_;
+    }
     yaw_ += w_ * dt;
 
     // ③ ★ Jasper: how far the robot CENTER moved since the previous report, in metres.
@@ -704,6 +716,7 @@ private:
   double push_cap_straight_{40.0}, push_cap_turn_{55.0};   // v8.1 force limit (PWM)
   static constexpr double kWhiskerHold = 0.3;   // s, whisker keeps priority this long after its last command
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr force_sub_;   // v8.2
+  rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr motion_fix_sub_;   // v9
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr display_sub_;  // v8.3
   rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr pantilt_sub_;   // v8.4
   rclcpp::Subscription<std_msgs::msg::Float32>::SharedPtr led_sub_;
@@ -763,6 +776,8 @@ private:
   static constexpr double kStillGyroUnits = 6.0; // raw gz units, max |gz - bias| that still counts as "not rotating"
   bool bias_ready_{false};
   double gyro_bias_{0.0};                       // raw gz units at rest (real robot ≈ −15)
+  double motion_fix_{0.0};                      // v9: rad/s added to the gyro rate while the wheels turn (learned)
+  static constexpr double kMotionFixMax = 0.0175;   // rad/s = 1 °/s — never trust more than this
   double still_sum_{0.0};                       // sum of gz during the current still window
   int still_count_{0};
   double still_time_{0.0};                      // s
