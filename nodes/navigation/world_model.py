@@ -62,7 +62,7 @@ class WorldModel(Node):
                                  gate_moving=p("gate_moving", 0.25).value)   # 11-27 움직이는 중엔 속도 예측 + 25 cm (빠르게 굴리면 놓쳤음)
         self.tf = Buffer()
         TransformListener(self.tf, self)
-        self.create_subscription(LaserScan, "/scan", self.on_scan, qos_profile_sensor_data)
+        self.create_subscription(LaserScan, "/scan_still", self.on_scan, qos_profile_sensor_data)
         self.create_subscription(String, "/semantic/adopt", self.on_adopt, 10)
         self.create_subscription(String, "/semantic/clear", self.on_clear, 10)
         self.pub_obj = self.create_publisher(String, "/semantic/objects", 1)

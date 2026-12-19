@@ -76,21 +76,15 @@ local_costmap:
       inflation_layer:
         inflation_radius: 0.20           # [m] 시뮬 0.5 → 0.30 → 0.25 → 0.20 → 11-11 0.18 = 최저선 (wiggle 없을 때) → 12-17 0.20: 몸 외접원 (Nav2 footprint 0.177, mover 여유 포함 0.191) 보다 크게 = 구름 밖이면 어떻게 돌아도 안 닿음. 좁은 곳은 wiggle 이 몸으로 검사
         cost_scaling_factor: 4.0
-      semantic_layer:                    # 11-19 비전 바닥 위험물 (nodes/navigation/floor_hazard.py) — 발닦개·양말처럼 LiDAR·ToF 가 못 보는 것.
-        plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear
-        enabled: true
-        footprint_clearing_enabled: false
-        observation_sources: semantic
-        semantic:
-          topic: /semantic/cloud
-          data_type: "PointCloud2"
-          marking: true
-          clearing: false
-          obstacle_max_range: 50.0
-          obstacle_min_range: 0.0
-          min_obstacle_height: 0.0
-          max_obstacle_height: 2.0
-          expected_update_rate: 0.0
+      semantic_layer:                    # 11-19 비전 바닥 위험물 + 11-25 가구 (nodes/navigation/floor_hazard.py) — LiDAR·ToF 가 못 보는 것.
+        plugin: "nav2_costmap_2d::StaticLayer"     # 12-20: 점 구름(ObstacleLayer) → 격자 한 장. 예전엔 지우려면 costmap 을 통째로 지워야 해서
+        enabled: true                              #   ToF 기억까지 날아갔음 (의자 안 피함). 격자는 새로 보내면 이 층만 통째로 바뀜
+        map_topic: /semantic/grid                  #   (SLAM 지도와 같은 칸 → 전역 costmap 크기를 안 바꿈)
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        track_unknown_space: false
+        use_maximum: true                          # 0 (이 층엔 없음) 이 아래 층 (라이다·ToF) 을 덮어쓰지 않게
+        trinary_costmap: true
       tof_layer:                         # 12-15 ToF (nodes/perception/tof_node.py) — 라이다(17.5 cm) 아래 낮은 것. 라이다가 못 지우게 따로 층
         plugin: "nav2_costmap_2d::ObstacleLayer"   #   (같은 층이면 라이다 빔이 낮은 장애물 위를 지나가며 지움). 지우기 = ToF 바닥 칸 (/tof/clear)
         enabled: true
@@ -153,21 +147,15 @@ global_costmap:
       inflation_layer:
         inflation_radius: 0.20           # 12-17 0.18 → 0.20 (지역과 같게, 몸 외접원 0.177~0.191 보다 크게)
         cost_scaling_factor: 4.0
-      semantic_layer:                    # 11-19 비전 바닥 위험물 (nodes/navigation/floor_hazard.py) — 발닦개·양말처럼 LiDAR·ToF 가 못 보는 것.
-        plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear
-        enabled: true
-        footprint_clearing_enabled: false
-        observation_sources: semantic
-        semantic:
-          topic: /semantic/cloud
-          data_type: "PointCloud2"
-          marking: true
-          clearing: false
-          obstacle_max_range: 50.0
-          obstacle_min_range: 0.0
-          min_obstacle_height: 0.0
-          max_obstacle_height: 2.0
-          expected_update_rate: 0.0
+      semantic_layer:                    # 11-19 비전 바닥 위험물 + 11-25 가구 (nodes/navigation/floor_hazard.py) — LiDAR·ToF 가 못 보는 것.
+        plugin: "nav2_costmap_2d::StaticLayer"     # 12-20: 점 구름(ObstacleLayer) → 격자 한 장. 예전엔 지우려면 costmap 을 통째로 지워야 해서
+        enabled: true                              #   ToF 기억까지 날아갔음 (의자 안 피함). 격자는 새로 보내면 이 층만 통째로 바뀜
+        map_topic: /semantic/grid                  #   (SLAM 지도와 같은 칸 → 전역 costmap 크기를 안 바꿈)
+        map_subscribe_transient_local: true
+        subscribe_to_updates: false
+        track_unknown_space: false
+        use_maximum: true                          # 0 (이 층엔 없음) 이 아래 층 (라이다·ToF) 을 덮어쓰지 않게
+        trinary_costmap: true
       tof_layer:                         # 12-15 ToF (nodes/perception/tof_node.py) — 라이다(17.5 cm) 아래 낮은 것. 라이다가 못 지우게 따로 층
         plugin: "nav2_costmap_2d::ObstacleLayer"   #   (같은 층이면 라이다 빔이 낮은 장애물 위를 지나가며 지움). 지우기 = ToF 바닥 칸 (/tof/clear)
         enabled: true
@@ -208,7 +196,7 @@ global_costmap:
 
 collision_monitor:                       # 마지막 안전망: 로봇 바로 앞 상자 안에 점이 생기면 정지/감속
   ros__parameters:
-    polygons: ["PolygonSlow"]            # 11-08 Jasper: 정지 상자(PolygonStop)·접근 제한(FootprintApproach) 끔. Whisker + 힘 제한이
+    polygons: ["PolygonSlow", "TofStop"]  # 12-20 TofStop 추가 (아래). 11-08 Jasper: 정지 상자(PolygonStop)·접근 제한(FootprintApproach) 끔. Whisker + 힘 제한이
                                          #   "닿아도 안전하게"를 맡음. 좁은 곳(11시 입구, 좌우 여유 3 cm)에서 둘이 전진·후진·회전을
                                          #   다 막아 6 분 얼어붙음 (20:55 탐색). 너무 박고 다니면 그때 다시 켤 것
     scan:
@@ -238,5 +226,30 @@ collision_monitor:                       # 마지막 안전망: 로봇 바로 �
         linear_max: 0.005
         theta_min: -2.0
         theta_max: 2.0
+    observation_sources: ["scan", "tof"]   # 12-20 ToF 도 (TofStop 만 씀)
+    tof:
+      type: "pointcloud"
+      topic: "/tof/points"                 # tof_node: 장애물 점만 (2 장 연속 확인), frame tof_link
+      min_height: 0.02                     # base_footprint 기준 (바닥 위 2 cm ~ 머리 높이)
+      max_height: 0.40
+      source_timeout: 1.0                  # ToF 는 ~0.35 s 늦음. 주의: 1 s 넘게 안 오면 Nav2 가 정지할 수 있음 → nav 쓸 땐 tof_node 켜기 (explore_all 은 켬)
+      enabled: true
+    TofStop:                             # 12-20 Jasper: Nav2 가 운전할 때도 ToF 가 보면 바로 섬 → Nav2 가 길을 다시 찾음.
+      type: "velocity_polygon"           #   전진할 때만 (뒤·회전은 안 막음 — 11-05 PolygonStop 이 후진까지 막아 갇혔던 것)
+      action_type: "stop"
+      min_points: 2
+      holonomic: false
+      sources_names: ["tof"]             # 라이다는 이 상자 안 씀 (라이다는 PolygonSlow 만)
+      visualize: true
+      polygon_pub_topic: "polygon_tof_stop"
+      enabled: true
+      velocity_polygons: ["forward"]
+      forward:                           # 몸 앞면 (0.14) ~ 8 cm 앞, 몸 폭 (mover 의 TOF_STOP_D 와 같게)
+        points: "[[0.22, 0.13], [0.22, -0.13], [0.14, -0.13], [0.14, 0.13]]"
+        linear_min: 0.005
+        linear_max: 1.0
+        theta_min: -2.0
+        theta_max: 2.0
     PolygonSlow:
+      sources_names: ["scan"]            # 12-20 ToF 는 TofStop 만
       points: "[[0.35, 0.20], [0.35, -0.20], [0.14, -0.20], [0.14, 0.20]]"   # 앞 1~22 cm → 30% 로 감속

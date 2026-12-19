@@ -73,7 +73,19 @@ TOF_TURN_R = 0.21         # m, 회전: 몸 모서리가 쓰는 원 (반지름 0.
 TOF_FRESH = 0.5           # s, 이보다 오래된 ToF 는 안 봄 (ToF 꺼져 있으면 예전처럼 동작)
 # 12-17 Jasper: "한 동작이 맞았나" 는 SLAM 을 기다리지 말고 직전·직후 스캔끼리 맞춰 (ICP) 바로 앎 → 남은 만큼 마저.
 #   지도 위 목표를 출발할 때 "이만큼 돌고/가라" 는 상대 명령으로 바꿔 두고, 끝났는지는 ICP 가 잰 실제 움직임으로 판단.
-ICP_TURN_TOL = math.radians(0.5)   # rad, 회전이 이보다 덜/더 됐으면 마저 (ICP 정밀도 ~0.3° — 더 조이면 잡음을 쫓음)
+ICP_TURN_TOL = math.radians(0.5)   # rad, (12-20 부터 회전은 아래 "멈춤 배우기" 가 정함 — Stop(icp=False) 일 때만 씀)
+# 12-20 회전 다시 (Jasper: "깔짝거림 제대로 해결"). 실물 원인 둘:
+#   ① 남은 각도에 비례해 느려지다 (K_TURN) 끝에 0.15 rad/s → 무거운 몸이 그 속도에선 안 돎 (브리지 기록 PWM 44, 바퀴 안 굴러감)
+#   ② step 의 TURN_STOP 이 일부러 5° 남기고 멈춤 → 매번 1~5° "마저" → 작은 회전은 출발 힘에 지나침 → 왔다 갔다
+#   → 일정한 속도로 돌다가 "멈추라 한 뒤 더 도는 양 (관성)" 만큼 일찍 멈춤. 관성은 숫자로 안 박고 ICP 로 매번 재서 배움 (바닥 바뀌어도 따라감).
+#     마저 돌기는 "몸이 매번 얼마나 들쭉날쭉한가" (배움) 의 두 배보다 클 때만 → 할 수 없는 정밀도를 쫓지 않음 (Jasper: 틀어져도 상관없게)
+TURN_W = 0.35            # rad/s, 일정한 회전 속도 (멈춤 직전까지 안 느려짐. 0.13 아래는 브리지가 못 돎)
+COAST0 = math.radians(3.0)        # 관성 첫 값 (배우기 전)
+COAST_SPREAD0 = math.radians(1.0) # 관성 들쭉날쭉 첫 값
+COAST_GAIN = 0.3                  # 한 번 잰 관성을 이만큼 따라감
+COAST_MAX = math.radians(15.0)
+TURN_FIX_MIN = math.radians(1.0)  # 마저 돌기 기준의 바닥 (ICP 잡음 ~0.5°)
+COAST_FILE = Path.home() / "scr_logs" / "turn_coast.json"
 ICP_ALONG_TOL = 0.01      # m, 직진 앞뒤가 이보다 틀리면 마저. 옆 밀림은 직진으로 못 고침 → 보고만
 ICP_FIXES = 2             # 마저 움직이기 최대 횟수
 ICP_SETTLE = 0.3          # s, 멈춘 뒤 이만큼 지나서 찍힌 스캔부터 "후"
@@ -167,6 +179,9 @@ class Job:
     tol: float = None            # 마저 움직일 때의 도착 기준 (turn rad / straight m). None = stop 값
     m: object = None             # 마지막 ICP 결과
     move_t0: float = None        # 실제로 움직이기 시작한 시각 (자이로 배우기에 보낼 회전 시간)
+    stop_yaw: float = None       # 12-20 turn: 멈추라 한 순간의 odom 방향 (관성 재기)
+    seg_yaw: float = None        # 12-20 turn: 이번 회전 조각을 시작한 odom 방향
+    seg_err: float = None        # 12-20 turn: 그때 남은 각도
 
 @dataclass
 class Pose2D:
@@ -236,6 +251,12 @@ class Mover:
         self.last_after = None                               # (odom 자세, 장면) — 직전 검사의 "후" (다음 "전" 으로 다시 씀)
         node.create_subscription(LaserScan, "scan", self.on_scan, 5)
         self.turn_pub = node.create_publisher(String, "gyro/turn_check", 10)   # 회전마다 odom vs ICP → gyro_learner (두 번째 선생님)
+        self.coast, self.coast_spread = COAST0, COAST_SPREAD0                # 12-20 회전 관성 (배움, 파일에 남김)
+        try:
+            c = json.loads(COAST_FILE.read_text())
+            self.coast, self.coast_spread = float(c["coast"]), float(c["spread"])
+        except Exception:
+            pass
         self.tof_pts, self.tof_t = [], -1e9                 # ToF 장애물 점 (몸 기준 x, y), 받은 시각
         node.create_subscription(PointCloud2, "tof/points", self.on_tof, 5)
         node.create_timer(0.1, self.tick)
@@ -700,11 +721,15 @@ class Mover:
             return self.finish_now(j.end_reason, j.end_left)
         if j.how == "turn":
             left = wrap(j.cmd[2] - m.dth)
-            if abs(left) <= ICP_TURN_TOL or "회전" in m.weak:
+            self.learn_coast(j, m)
+            # 몸이 해낼 수 있는 가장 작은 회전 = 관성 (출발하자마자 멈춰도 그만큼 돎) · 매번 들쭉날쭉한 양의 두 배 → 그보다 작은 차이는 안 쫓음
+            fix_min = max(TURN_FIX_MIN, self.coast, 2.0 * self.coast_spread)
+            if abs(left) <= fix_min or "회전" in m.weak:
                 return self.finish_now("arrived", abs(left))
-            self.say(f"ICP: {math.degrees(m.dth):+.2f}° 돌았음 (명령 {math.degrees(j.cmd[2]):+.2f}°) → {math.degrees(left):+.2f}° 마저")
+            self.say(f"ICP: {math.degrees(m.dth):+.2f}° 돌았음 (명령 {math.degrees(j.cmd[2]):+.2f}°) → {math.degrees(left):+.2f}° 마저 "
+                     f"(기준 {math.degrees(fix_min):.1f}°)")
             j.to = Pose2D(j.to.x, j.to.y, wrap(pose.yaw + left))
-            j.tol = ICP_TURN_TOL                                  # 0.15 rad/s × 0.1 s 틱 = 0.86° 씩 → 더 조이면 왔다 갔다
+            j.tol = None
         else:
             ang = wrap(j.line - (j.start.yaw if j.start else pose.yaw)) if j.line is not None else 0.0
             u = (math.cos(ang), math.sin(ang))                   # 직선 방향 (출발 몸 기준)
@@ -716,10 +741,48 @@ class Mover:
             j.tol = ICP_ALONG_TOL                                 # 0.07 m/s × 0.1 s 틱 = 7 mm 씩
         j.fixes += 1
         j.verify_since, j.best, j.best_t = None, None, self.clock()
+        j.seg_yaw = j.stop_yaw = None                            # 새 회전 조각
+
+    def learn_coast(self, j, m):
+        """멈추라 한 뒤 더 돈 양 = ICP 로 잰 최종 회전 − 멈추라 한 순간 odom 회전 (12-20). 충분히 속도가 붙은 조각만 배움"""
+        if (not m.ok or "회전" in m.weak or j.stop_yaw is None or j.seg_yaw is None or j.o0 is None
+                or j.end_reason != "arrived"):
+            return
+        seg = wrap(j.stop_yaw - j.seg_yaw)                   # 이번 조각에서 멈추라 할 때까지 돈 양 (odom)
+        if abs(seg) < 2 * self.coast or abs(seg) < math.radians(10):
+            return                                           # 속도가 덜 붙음 → 관성이 다름
+        d = 1.0 if seg > 0 else -1.0
+        obs = d * wrap(m.dth - wrap(j.stop_yaw - j.o0[2]))   # 멈추라 한 뒤 실제로 더 돈 양 (+ = 더 돎)
+        if not -math.radians(5) < obs < COAST_MAX:
+            return
+        old = self.coast
+        self.coast_spread += COAST_GAIN * (abs(obs - self.coast) - self.coast_spread)
+        self.coast = min(COAST_MAX, max(0.0, self.coast + COAST_GAIN * (obs - self.coast)))
+        self.say(f"회전 관성: 이번 {math.degrees(obs):+.2f}° → 배운 값 {math.degrees(old):.2f} → {math.degrees(self.coast):.2f}° "
+                 f"(들쭉날쭉 {math.degrees(self.coast_spread):.2f}°)")
+        try:
+            COAST_FILE.parent.mkdir(parents=True, exist_ok=True)
+            COAST_FILE.write_text(json.dumps({"coast": self.coast, "spread": self.coast_spread}))
+        except Exception:
+            pass
 
     def tick_turn(self, j, pose):
         err = wrap(j.to.yaw - pose.yaw)
         self.progress(j, abs(err))
+        if j.stop.icp and j.before is not None:                  # 12-20: 일정 속도 + 관성만큼 일찍 멈춤 (ICP 가 끝에서 확인)
+            o = self.odom_pose()
+            if j.seg_yaw is None and o is not None:
+                j.seg_yaw, j.seg_err = o[2], abs(err)
+            if abs(err) <= self.coast:
+                j.stop_yaw = o[2] if o is not None else None
+                return self.finish("arrived", abs(err))
+            why = self.watchdog(j, abs(err))
+            if why:
+                return self.finish(why, abs(err))
+            if j.stop.tof and self.tof_hits("turn") >= TOF_MIN_PTS:
+                return self.finish("blocked_tof", abs(err))
+            self.drive(0.0, (1.0 if err > 0 else -1.0) * TURN_W)
+            return
         if abs(err) < (j.tol if j.tol is not None else j.stop.yaw_tol):
             return self.finish("arrived", abs(err))
         why = self.watchdog(j, abs(err))

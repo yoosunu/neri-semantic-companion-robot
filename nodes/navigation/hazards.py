@@ -23,7 +23,7 @@ import math
 
 import numpy as np
 
-FLAT = ("doormat", "rug", "sock", "towel", "clothes", "plastic bag")   # rug: 11-20 YOLOE 가 발닦개를 rug 로 더 자주 부름 (0.67~0.81). Jasper: 둘 다 피함
+FLAT = ("doormat", "rug", "sock", "clothes", "plastic bag")   # 12-20 towel 뺌 (Jasper: 수건은 너무 자주 바뀜, 벽 너머 커튼을 towel 로)   # rug: 11-20 YOLOE 가 발닦개를 rug 로 더 자주 부름 (0.67~0.81). Jasper: 둘 다 피함
 LOW = ("shoe", "slipper")
 
 
@@ -73,6 +73,18 @@ def grow(poly, pad):
     v = poly - c
     n = np.maximum(np.hypot(v[:, 0], v[:, 1]), 1e-6)[:, None]
     return poly + v / n * pad
+
+
+def fill_points(poly, step):
+    """다각형 안을 step 격자로 채운 점 (12-20 floor_hazard 빈 바닥 확인)"""
+    p = np.asarray(poly, float)
+    if len(p) < 3:
+        return p.reshape(-1, 2)
+    (x0, y0), (x1, y1) = p.min(0), p.max(0)
+    xs, ys = np.meshgrid(np.arange(x0, x1 + step, step), np.arange(y0, y1 + step, step))
+    g = np.column_stack([xs.ravel(), ys.ravel()])
+    g = g[inside(p, g)]
+    return g if len(g) else p
 
 
 def area(poly):

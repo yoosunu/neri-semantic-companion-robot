@@ -6,9 +6,15 @@
         → /semantic/cloud (map 좌표 점, costmap semantic_layer 가 받음. LiDAR 가 안 지움 = 위스커 층과 같은 설정)
   왜 (11-19 Jasper): 발닦개는 LiDAR 높이 아래·ToF 엔 너무 얇음·자이로는 헛돈다는 것만 앎 → 애초에 안 밟는 게 최선 → 비전만 가능.
         센서가 볼 수 있는 건 (의자 다리, 의자에 걸린 수건) 센서가 피함 → 이름표만.
-  입력: semantic/seen (String JSON), /scan (LaserScan), /semantic/clear (아무 String → 전부 지움 + 비용지도 초기화)
+  입력: semantic/seen (String JSON), /scan_still (LaserScan, 12-20 돌 때 스캔 뺀 것), /semantic/clear (아무 String → 전부 지움), /odom, /map
         지우기: ros2 topic pub --once /semantic/clear std_msgs/msg/String "{data: all}"
-  출력: /semantic/cloud (PointCloud2, frame), /semantic/hazards (String JSON 목록, 1 Hz — 나중에 탐색기가 봄)
+  출력: /semantic/cloud (PointCloud2, frame — RViz 용), /semantic/grid (OccupancyGrid, SLAM 지도와 같은 칸 — costmap semantic_layer),
+        /semantic/hazards (String JSON 목록, 1 Hz — 나중에 탐색기가 봄)
+  12-20 (Jasper): costmap 을 통째로 지우지 않음. 예전엔 가구가 지워지거나 옮겨지거나 침대 크기가 바뀔 때마다 지역·전역 costmap 을
+        통째로 지우고 다시 그림 → ToF 로 본 의자 다리 기억까지 날아가 의자를 안 피함. 이제 가구·위험물은 격자 한 장 (StaticLayer) →
+        새로 보내면 그 층만 통째로 바뀜. 다른 층은 안 건드림.
+  12-20: 돌 때 찍힌 사진은 버림 (scan_gate 와 같은 기준) — 회전 중 사진 → 바닥 투영이 비스듬히 밀림 (벽 너머 평행사변형 towel).
+        바닥 위험물은 SLAM 지도에서 "라이다가 본 빈 바닥" 안에만 — 벽 너머는 라이다 점이 원래 0 개라 "센서 사각" 으로 잘못 통과했음.
   파라미터: frame (map; SLAM 없이 시험할 땐 odom), on 0.5, scan_max 2, rate_hz 1.0
   2단계 (11-20): floor/blobs (바닥 감지, 초당 2 번) 의 가장 가까운 점을 표시 근처에서 모아 "다가갈수록 끌려오나" →
         끌려오면 떠 있는 것 (발자국이 엉뚱) → 표시 빼고 비용지도 초기화. 안 끌려오면 "바닥 확인" (hazards.floating)
@@ -29,6 +35,10 @@ import rclpy
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
+from collections import deque
+
+from nav_msgs.msg import OccupancyGrid, Odometry
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
@@ -40,6 +50,7 @@ except ImportError:                                                     # Nav2 �
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import furniture as fu  # noqa: E402
+import scan_gate  # noqa: E402
 import hazards as hz  # noqa: E402
 
 MARK_Z = 0.05
@@ -77,7 +88,7 @@ class FloorHazard(Node):
         TransformListener(self.tf, self)
         self.scan = None
         self.create_subscription(String, "semantic/seen", self.on_seen, 10)
-        self.create_subscription(LaserScan, "/scan", lambda m: setattr(self, "scan", m), qos_profile_sensor_data)
+        self.create_subscription(LaserScan, "/scan_still", lambda m: setattr(self, "scan", m), qos_profile_sensor_data)
         self.create_subscription(String, "/semantic/clear", self.on_clear, 10)
         self.create_subscription(String, "floor/blobs", self.on_blobs, 10)
         self.pub_cloud = self.create_publisher(PointCloud2, "/semantic/cloud", 1)
@@ -87,6 +98,14 @@ class FloorHazard(Node):
         self.pub_adopt = self.create_publisher(String, "/semantic/adopt", 10)
         self.create_subscription(String, "/semantic/object_event", self.on_object_event, 10)
         self.create_timer(1.0 / p("rate_hz", 1.0).value, self.tick)
+        # 12-20 격자 층 + 사진 회전 문 + 빈 바닥 확인
+        latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.pub_grid = self.create_publisher(OccupancyGrid, "/semantic/grid", latched)
+        self.map = None
+        self.grid_key = None
+        self.create_subscription(OccupancyGrid, "/map", self.on_map, latched)
+        self.yaw_hist = deque()                                          # (time.time, odom 방향, |회전 속도|)
+        self.create_subscription(Odometry, "/odom", self.on_odom, 20)
         # 지우기: 점 구름만 비우면 costmap 층 (clearing: false) 에 칸이 남음 → 비용지도 전체 초기화 (LiDAR·위스커는 다음 주기에 다시 채움)
         self.clear_cli = [self.create_client(ClearEntireCostmap, s) for s in (
             "/global_costmap/clear_entirely_global_costmap", "/local_costmap/clear_entirely_local_costmap")] if ClearEntireCostmap else []
@@ -112,8 +131,52 @@ class FloorHazard(Node):
         ok = np.isfinite(r) & (r > m.range_min) & (r < m.range_max)
         return apply(T, np.column_stack([r[ok] * np.cos(a[ok]), r[ok] * np.sin(a[ok])]))
 
+    def on_map(self, m):
+        self.map = m
+
+    def on_odom(self, m):
+        q = m.pose.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        now = time.time()
+        self.yaw_hist.append((now, yaw, abs(m.twist.twist.angular.z)))
+        while self.yaw_hist and self.yaw_hist[0][0] < now - 6.0:
+            self.yaw_hist.popleft()
+
+    def turned_since(self, t_img):
+        """사진 찍은 때부터 지금까지 돌았나 (12-20). 돌았으면 이유 글, 아니면 None"""
+        h = [x for x in self.yaw_hist if x[0] >= t_img - 0.3]
+        if not h:
+            return None
+        w_max = max(x[2] for x in h)
+        dyaw = abs(math.atan2(math.sin(h[-1][1] - h[0][1]), math.cos(h[-1][1] - h[0][1])))
+        if w_max > scan_gate.w_still() or dyaw > math.radians(2.0):
+            return f"사진 뒤 회전 {math.degrees(dyaw):.1f}° (최대 {math.degrees(w_max):.0f} °/s)"
+        return None
+
+    def free_fraction(self, poly):
+        """다각형 안 칸 중 SLAM 지도가 '빈 바닥(0)' 인 비율 (12-20). 지도 없으면 None"""
+        m = self.map
+        if m is None or self.frame != m.header.frame_id:
+            return None
+        i = m.info
+        pts = hz.fill_points(poly, i.resolution)
+        if len(pts) == 0:
+            return None
+        c = ((pts[:, 0] - i.origin.position.x) / i.resolution).astype(int)
+        r = ((pts[:, 1] - i.origin.position.y) / i.resolution).astype(int)
+        ok = (c >= 0) & (c < i.width) & (r >= 0) & (r < i.height)
+        d = np.asarray(m.data, dtype=np.int8)
+        free = np.zeros(len(pts), bool)
+        free[ok] = d[r[ok] * i.width + c[ok]] == 0
+        return float(free.mean())
+
     def on_seen(self, msg):
         j = json.loads(msg.data)
+        if j.get("t_img"):                                              # 12-20 돌 때 찍은 사진 → 버림
+            why = self.turned_since(float(j["t_img"]))
+            if why:
+                self.get_logger().info(f"HAZARD #{j.get('id')} 사진 버림: {why}")
+                return
         objs = []
         if j.get("name") and not j["name"].endswith("?"):
             objs.append(j)
@@ -137,6 +200,11 @@ class FloorHazard(Node):
             out = apply(To, o.get("outline") or np.zeros((0, 2)))
             foot = apply(To, o.get("footprint") or np.zeros((0, 2)))
             poly = hz.shape_for(o["name"], out, foot)
+            ff = self.free_fraction(poly)
+            if ff is not None and ff < FREE_MIN:                         # 12-20 벽 너머·모르는 곳 → 안 찍음
+                self.get_logger().info(f"HAZARD #{j.get('id')} {o['name']} {o['conf']:.2f} → 안 찍음 | 빈 바닥 {ff * 100:.0f}% "
+                                       f"(< {FREE_MIN * 100:.0f}%, 벽 너머·모르는 곳)")
+                continue
             res, why = self.H.judge(o["name"], o["conf"], poly, pts)
             if res == "mark":
                 dist = math.hypot(*(poly.mean(0) - np.array(Tb[:2])))
@@ -272,10 +340,8 @@ class FloorHazard(Node):
                     self.get_logger().info(f"HAZARD {it['name']} 바닥 확인 (다가간 {it['move']:.2f} m 에 {it['pull']:+.2f} m) | 기록: {rec}")
 
     def clear_costmaps(self, local_only=False):
-        for cl in self.clear_cli[1:] if local_only else self.clear_cli:
-            if cl.service_is_ready():
-                fut = cl.call_async(ClearEntireCostmap.Request())
-                fut.add_done_callback(lambda _: self.publish_cloud())  # 지운 직후 우리 점 구름 바로 다시 (1 초 빈틈 줄임)
+        """12-20 (Jasper): costmap 을 통째로 지우지 않음 — 우리 층(격자)만 새로 보냄. 다른 층 (라이다·ToF) 은 그대로"""
+        self.publish_cloud()
 
     def check_drift(self):
         """11-25 map↔odom 이 한 칸 넘게 바뀌면 지역 costmap 만 지움 (전역은 map 좌표라 괜찮음)."""
@@ -323,8 +389,36 @@ class FloorHazard(Node):
         m.row_step = 12 * len(pts)
         m.data = b"".join(struct.pack("<fff", float(x), float(y), MARK_Z) for x, y in pts)
         self.pub_cloud.publish(m)
+        self.publish_grid(pts)
         self.pub_furn.publish(String(data=json.dumps([{"name": F.name, "corners": np.round(r["corners"], 3).tolist()}
                                                       for F, r in self.F.shapes() if r is not None])))
+
+
+    def publish_grid(self, pts):
+        """12-20 가구·위험물 점 → SLAM 지도와 같은 칸의 격자 (값 100 = 막힘, 0 = 이 층엔 없음). 바뀌었을 때만 보냄"""
+        mp = self.map
+        if mp is None or self.frame != mp.header.frame_id:
+            return
+        i = mp.info
+        g = np.zeros(i.width * i.height, np.int8)
+        if len(pts):
+            c = ((pts[:, 0] - i.origin.position.x) / i.resolution).astype(int)
+            r = ((pts[:, 1] - i.origin.position.y) / i.resolution).astype(int)
+            ok = (c >= 0) & (c < i.width) & (r >= 0) & (r < i.height)
+            g[r[ok] * i.width + c[ok]] = 100
+        key = (i.width, i.height, round(i.origin.position.x, 3), round(i.origin.position.y, 3), hash(g.tobytes()))
+        if key == self.grid_key:
+            return
+        self.grid_key = key
+        out = OccupancyGrid()
+        out.header.stamp = self.get_clock().now().to_msg()
+        out.header.frame_id = mp.header.frame_id
+        out.info = i
+        out.data = g.tolist()
+        self.pub_grid.publish(out)
+
+
+FREE_MIN = 0.8   # 12-20 바닥 위험물: 다각형의 이만큼은 SLAM 지도 "빈 바닥" 이어야 찍음 (벽 너머·모르는 곳 막기)
 
 
 def main():

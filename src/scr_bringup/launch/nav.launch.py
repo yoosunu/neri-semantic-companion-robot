@@ -47,6 +47,38 @@ def merged_params():
     r = subprocess.run(["python3", merge, step2, os.path.join(cfg, "nav2_explore.yaml"), out],
                        check=True, capture_output=True, text=True)
     print(r.stdout)
+    import yaml                                             # 12-20: 복구 동작에서 costmap 지우기 뺀 행동 트리
+    p = yaml.safe_load(open(out))
+    bt = bt_without_clearing()
+    p["bt_navigator"]["ros__parameters"]["default_nav_to_pose_bt_xml"] = bt
+    p["bt_navigator"]["ros__parameters"]["default_nav_through_poses_bt_xml"] = bt
+    yaml.safe_dump(p, open(out, "w"), allow_unicode=True, sort_keys=False)
+    return out
+
+
+def bt_without_clearing(out="/tmp/nav2_bt_no_clear.xml"):
+    """12-20 Jasper: Nav2 복구 동작에서 costmap 통째 지우기를 뺀 행동 트리 (설치된 기본 트리에서 ClearEntireCostmap 만 걷어냄).
+    왜: 막힐 때마다 지역·전역 costmap 을 지움 → ToF 로 본 의자 다리·비전 가구 기억이 날아가 의자 코앞까지 다시 감 (12-20 실물).
+    라이다 점은 다음 스캔 광선이 지우니까 통째 지우기가 필요 없음. 빈 묶음 노드가 남으면 트리가 안 열리니 같이 걷어냄."""
+    import xml.etree.ElementTree as ET
+    src = os.path.join(get_package_share_directory("nav2_bt_navigator"), "behavior_trees",
+                       "navigate_to_pose_w_replanning_and_recovery.xml")
+    tree = ET.parse(src)
+    removed = [0]
+
+    def prune(el):
+        for ch in list(el):
+            if ch.tag == "ClearEntireCostmap":
+                el.remove(ch)
+                removed[0] += 1
+            else:
+                prune(ch)
+                if ch.tag in ("Sequence", "Fallback", "ReactiveSequence", "ReactiveFallback", "RoundRobin",
+                              "PipelineSequence") and len(ch) == 0:
+                    el.remove(ch)
+    prune(tree.getroot())
+    tree.write(out, encoding="unicode")
+    print(f"[nav] 행동 트리: costmap 지우기 {removed[0]} 개 뺌 → {out}")
     return out
 
 
@@ -90,6 +122,9 @@ def generate_launch_description():
             launch_arguments={"ugv_port": LaunchConfiguration("ugv_port"),
                               "drive_mode": LaunchConfiguration("drive_mode"),
                               "odom_source": LaunchConfiguration("odom_source")}.items()),
+
+        # 12-20 돌 때 찍힌 (휜) 스캔은 버리는 문: /scan → /scan_still (SLAM·world_model·floor_hazard 가 받음)
+        ExecuteProcess(cmd=["python3", "-u", os.path.join(REPO, "nodes", "navigation", "scan_gate.py")], output="screen"),
 
         # 브리지가 자이로 영점(3 s)을 잰 뒤 odom 을 내기 시작 → SLAM·Nav2 는 5 s 뒤에
         TimerAction(period=5.0, actions=[

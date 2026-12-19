@@ -33,8 +33,8 @@ check("1 발닦개 + LiDAR 0점 → 표시", r1[0] == "mark" and abs(hz.area(mat
 
 # 2. 의자에 걸린 수건: 이름은 바닥형인데 그 자리에 의자 다리 LiDAR 점 → 이름표만
 legs = np.array([(0.8, -0.5), (0.81, -0.5), (1.2, -0.5), (1.21, -0.5), (0.8, -0.1), (1.2, -0.1)])
-towel = hz.shape_for("towel", rect(1.0, -0.3, 0.45, 0.45), [])
-r2 = H.judge("towel", 0.7, towel, np.vstack([wall, legs]))
+mat2 = hz.shape_for("doormat", rect(1.0, -0.3, 0.45, 0.45), [])
+r2 = H.judge("doormat", 0.7, mat2, np.vstack([wall, legs]))
 check("2 걸린 수건 (의자 다리 점) → 이름표만", r2[0] == "skip" and "센서가 봄" in r2[1], r2)
 
 # 3. 바닥형 아님 / 점수 낮음
@@ -47,8 +47,8 @@ r4 = H.judge("shoe", 0.6, shoe, wall)
 check("4 신발 발자국 줄 → 띠로 표시", r4[0] == "mark" and 0.004 < hz.area(shoe) < 0.03, (r4, round(hz.area(shoe), 4)))
 
 # 5. 떠 있는 것의 엉뚱한 발자국 (넓이 2 m²) → 안 찍음
-big = hz.shape_for("towel", rect(2.5, 0, 1.6, 1.3), [])
-check("5 넓이 2 m² → 안 찍음", H.judge("towel", 0.9, big, wall)[0] == "skip")
+big = hz.shape_for("doormat", rect(2.5, 0, 1.6, 1.3), [])
+check("5 넓이 2 m² → 안 찍음", H.judge("doormat", 0.9, big, wall)[0] == "skip")
 
 # 6. 같은 발닦개를 조금 옮겨 다시 봄 → 합침 (1 개)
 far = hz.shape_for("doormat", rect(1.05, 0.22, 0.69, 0.59), [])     # 멀리서 본 것 (크게 나옴, 11-19 실측)
@@ -104,7 +104,7 @@ check("15 5 cm 떠 있음, 45 cm 다가감 → 떠 있음 (끌려옴 ~12 cm)", v
 check("16 2 cm 떠 있음 → 바닥으로 침 (오차 10 % 미만)", v2[0] is False, tuple(round(x, 3) for x in v2[1:]))
 check("17 거의 안 움직임 (제자리) → 판단 안 함", vr[0] is None)
 Q = hz.HazardMap()
-Q.add("towel", 0.7, hz.shape_for("towel", rect(1.3, 0.0, 0.4, 0.3), []), 0.0, 1.3)       # 떠 있는 것의 멀리 찍힌 발자국
+Q.add("doormat", 0.7, hz.shape_for("doormat", rect(1.3, 0.0, 0.4, 0.3), []), 0.0, 1.3)       # 떠 있는 것의 멀리 찍힌 발자국
 ev = []
 for r, (rx, ry, px, py) in zip(range(3), seen(0.05, [0.0, 0.25, 0.5])):
     ev += Q.observe(rx, ry, px, py)
@@ -128,7 +128,7 @@ for rx in (0.36, 0.43, 0.50):                                        # 더 다�
 check("21 더 다가가면 → 바닥 확인", [e[0] for e in ev] == ["ground"], [e[0] for e in ev])
 
 Q2 = hz.HazardMap()                                                  # 18 과 같은 떠 있는 수건을 장면 단위로 (조각 하나 더 섞어서)
-Q2.add("towel", 0.7, hz.shape_for("towel", rect(1.45, 0.0, 0.4, 0.3), []), 0.0, 1.3)
+Q2.add("doormat", 0.7, hz.shape_for("doormat", rect(1.45, 0.0, 0.4, 0.3), []), 0.0, 1.3)
 ev2 = []
 for rx, ry, px, py in seen(0.05, [0.0, 0.2, 0.35, 0.5]):
     ev2 += Q2.observe_frame(rx, ry, [(px, py), (px + 0.15, 0.05)], remove=True)

@@ -328,6 +328,8 @@ class Stepper:
         if res.ok:
             pass                                                            # 성공/실패는 다가가기까지 끝난 자리로 판단 (arrived)
         else:                                                               # 12-16: 영영 버리지 않고 벌점 (ToF 가 막힘을 봤으면 확정)
+            if res.reason in ("no_path", "no_progress"):
+                self.save_fail(res.reason, c)                               # 12-20: "길 없음" 순간 비용지도 그림 (원인 보기)
             hard = self.tof_blocked()
             t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
             self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
@@ -411,6 +413,43 @@ class Stepper:
             then()
         self.mover.go(Pose2D(p.x, p.y, back.yaw), "turn", stop=TURN_STOP,
                       done=lambda r: self.mover.go(back, "straight", stop=ESCAPE_STOP, done=backed))
+
+    def save_fail(self, reason, goal):
+        """12-20: 못 간 순간의 전역 비용지도 → logs/lab/explore/fail_<시각>_<번호>_<이유>.ppm (+ .npz 원자료).
+        색: 흰 = 0, 회색 = 1~98 (부풀림), 빨강 = 99~252, 검정 = 253 이상 (몸이 못 들어감), 파랑 = 모름, 초록 = 로봇, 노랑 = 목표.
+        그림 하나로 '몸 모양 (좁은 틈)' / 'ToF·비전 헛것' / '목표가 막힌 칸' 중 무엇인지 가름"""
+        cm = self.cost_msg
+        p = self.mover.pose()
+        if cm is None or p is None:
+            return
+        try:
+            w, h, res = cm.info.width, cm.info.height, cm.info.resolution
+            ox, oy = cm.info.origin.position.x, cm.info.origin.position.y
+            c = np.array(cm.data, dtype=np.int16).reshape(h, w)
+            img = np.full((h, w, 3), 255, np.uint8)
+            img[(c > 0) & (c < 99)] = (170, 170, 170)
+            img[(c >= 99) & (c < 253)] = (220, 60, 60)
+            img[c >= 253] = (0, 0, 0)
+            img[c < 0] = (90, 120, 220)
+
+            def dot(x, y, col):
+                r0, c0 = int((y - oy) / res), int((x - ox) / res)
+                img[max(0, r0 - 1):r0 + 2, max(0, c0 - 1):c0 + 2] = col
+            dot(p.x, p.y, (40, 200, 40))
+            dot(goal["x"], goal["y"], (240, 200, 0))
+            img = img[::-1].repeat(6, 0).repeat(6, 1)                          # 위 = +y, 6 배 크게
+            d = Path("logs/lab/explore")
+            d.mkdir(parents=True, exist_ok=True)
+            stem = d / f"fail_{time.strftime('%m%d_%H%M%S')}_{self.n:02d}_{reason}"
+            with open(stem.with_suffix(".ppm"), "wb") as fo:
+                fo.write(f"P6 {img.shape[1]} {img.shape[0]} 255\n".encode() + img.tobytes())
+            np.savez(stem.with_suffix(".npz"), cost=c, info=np.array([res, ox, oy]),
+                     robot=np.array([p.x, p.y, p.yaw]), goal=np.array([goal["x"], goal["y"]]))
+            r0, c0 = int((goal["y"] - oy) / res), int((goal["x"] - ox) / res)
+            gv = int(c[r0, c0]) if 0 <= r0 < h and 0 <= c0 < w else None
+            self.say(f"못 간 순간 비용지도 저장: {stem}.ppm · 목표 칸 비용 {gv}")
+        except Exception as e:                                              # noqa: BLE001 — 기록 실패로 탐색을 멈추진 않음
+            self.say(f"비용지도 저장 실패: {e}")
 
     def cost_grid(self):
         """전역 비용지도 → wiggle 이 읽는 지도 (100 = 막힘(라이다·ToF·비전·위스커), −1 = 모름, 0 = 나머지)"""
