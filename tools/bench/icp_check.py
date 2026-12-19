@@ -9,8 +9,10 @@
     ICP  = 전·후 스캔끼리 맞춘 움직임 (nodes/navigation/icp.py) — odom 을 출발점으로
     정답 = --map 이 있으면 전·후 스캔을 저장 지도에 맞춘 자리의 차이 (tools/bench/truth_watch.py 와 같은 계산)
   회전마다 "자이로(odom) − ICP" 를 모아서 끝에 눈금·쏠림을 따로 가름 (빨간 화살표의 두 번째 선생님이 될 값)
+  --teach (12-20): 회전마다 mover 처럼 /gyro/turn_check 를 보냄 → gyro_learner 를 켜 두면 이 시험으로 배우기를 볼 수 있음
 """
 import argparse
+import json
 import math
 import os
 import sys
@@ -23,6 +25,7 @@ from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.time import Time
 from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -65,6 +68,7 @@ class Check:
             self.tw = tw
             self.M = tw.load_map(os.path.expanduser(a.map))
         self.truth = None
+        self.teach = self.n.create_publisher(String, "gyro/turn_check", 10) if a.teach else None
 
     def spin(self, s):
         t = time.time() + s
@@ -162,6 +166,8 @@ class Check:
             rows.append((kind, od, m, tr))
             if kind == "turn" and m.ok:
                 turns.append((od[2], m.dth, dur))
+                if self.teach is not None and "회전" not in m.weak:
+                    self.teach.publish(String(data=json.dumps({"odom": od[2], "icp": m.dth, "dur": dur})))
             Pb, ob = Pa, oa
         self.report(rows, turns)
 
@@ -195,6 +201,7 @@ def main():
     ap.add_argument("--map", default=None)
     ap.add_argument("--seq", default="turn:90,turn:90,turn:90,turn:90,turn:-90,turn:-90,straight:0.3,straight:-0.3")
     ap.add_argument("--sim", action="store_true")
+    ap.add_argument("--teach", action="store_true", help="회전마다 /gyro/turn_check (gyro_learner 가 배움)")
     a = ap.parse_args()
     rclpy.init()
     c = Check(a)

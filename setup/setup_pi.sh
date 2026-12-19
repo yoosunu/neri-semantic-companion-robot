@@ -44,7 +44,8 @@ sudo DEBIAN_FRONTEND=noninteractive apt-get -y upgrade
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
   locales curl git tmux htop socat software-properties-common \
   avahi-daemon \
-  build-essential python3-pip python3-serial nlohmann-json3-dev
+  build-essential python3-pip python3-serial nlohmann-json3-dev \
+  python3-scipy                                     # 12-20 icp.py KD-tree (없으면 느린 계산)
 # avahi-daemon: Mac 에서 ssh <user>@<pi-host>.local 로 찾을 수 있게 (Ubuntu Server 기본엔 없음)
 sudo locale-gen en_US en_US.UTF-8 >/dev/null
 sudo update-locale LC_ALL=en_US.UTF-8 LANG=en_US.UTF-8
