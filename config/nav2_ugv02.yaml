@@ -56,7 +56,7 @@ behavior_server:                         # 복구 동작 (spin / backup) 도 기
 local_costmap:
   local_costmap:
     ros__parameters:
-      plugins: ["obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "tof_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게, 12-15 ToF 도 같은 자리
+      plugins: ["obstacle_layer", "voxel_layer", "tof_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게. 12-17 ToF 는 라이다와 같게 부풀리기 앞 (얇은 12 cm 면 ToF 물체 바로 앞까지 감)
       whisker_layer:                     # 11-06 Whisker 2층: 부딪힘·끄덕임 자리 (nodes/navigation/whisker.py) — LiDAR 가 못 보는 것
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -74,7 +74,7 @@ local_costmap:
           expected_update_rate: 0.0
       footprint: "[[0.13, 0.12], [0.13, -0.12], [-0.13, -0.12], [-0.13, 0.12]]"   # 252×230 mm (+약간), robot_radius 대신
       inflation_layer:
-        inflation_radius: 0.18           # [m] 시뮬 0.5 → 0.30 → 0.25 → 0.20 → 11-11 0.18 = 최저선: 몸 외접원 0.177 (이보다 작으면 "돌 수 있는 칸"(비용<78)을 비용지도로 못 가림)
+        inflation_radius: 0.20           # [m] 시뮬 0.5 → 0.30 → 0.25 → 0.20 → 11-11 0.18 = 최저선 (wiggle 없을 때) → 12-17 0.20: 몸 외접원 (Nav2 footprint 0.177, mover 여유 포함 0.191) 보다 크게 = 구름 밖이면 어떻게 돌아도 안 닿음. 좁은 곳은 wiggle 이 몸으로 검사
         cost_scaling_factor: 4.0
       semantic_layer:                    # 11-19 비전 바닥 위험물 (nodes/navigation/floor_hazard.py) — 발닦개·양말처럼 LiDAR·ToF 가 못 보는 것.
         plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear
@@ -133,7 +133,7 @@ local_costmap:
 global_costmap:
   global_costmap:
     ros__parameters:
-      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "inflation_layer", "whisker_layer", "semantic_layer", "tof_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게, 12-15 ToF 도 같은 자리
+      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "tof_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게. 12-17 ToF 는 라이다와 같게 부풀리기 앞
       whisker_layer:                     # 11-06 Whisker 2층: 부딪힘·끄덕임 자리 (nodes/navigation/whisker.py) — LiDAR 가 못 보는 것
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -151,7 +151,7 @@ global_costmap:
           expected_update_rate: 0.0
       footprint: "[[0.13, 0.12], [0.13, -0.12], [-0.13, -0.12], [-0.13, 0.12]]"
       inflation_layer:
-        inflation_radius: 0.18           # 11-11 최저선 0.18 (지역과 같게, 몸 외접원 0.177)
+        inflation_radius: 0.20           # 12-17 0.18 → 0.20 (지역과 같게, 몸 외접원 0.177~0.191 보다 크게)
         cost_scaling_factor: 4.0
       semantic_layer:                    # 11-19 비전 바닥 위험물 (nodes/navigation/floor_hazard.py) — 발닦개·양말처럼 LiDAR·ToF 가 못 보는 것.
         plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear

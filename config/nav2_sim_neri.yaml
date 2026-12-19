@@ -69,7 +69,7 @@ local_costmap:
         cost_scaling_factor: 4.0
       footprint: "[[0.13, 0.12], [0.13, -0.12], [-0.13, -0.12], [-0.13, 0.12]]"   # 실물 몸 (robot_radius 대신)
       inflation_layer:
-        inflation_radius: 0.18
+        inflation_radius: 0.20
         cost_scaling_factor: 4.0
 
 global_costmap:
@@ -97,5 +97,5 @@ global_costmap:
         cost_scaling_factor: 4.0
       footprint: "[[0.13, 0.12], [0.13, -0.12], [-0.13, -0.12], [-0.13, 0.12]]"
       inflation_layer:
-        inflation_radius: 0.18
+        inflation_radius: 0.20
         cost_scaling_factor: 4.0
