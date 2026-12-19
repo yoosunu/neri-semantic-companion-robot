@@ -14,12 +14,16 @@
   두 번째 선생님 (12-17): mover 가 회전을 끝낼 때마다 직전·직후 스캔끼리 맞춘 ICP 각도를 보냄 (/gyro/turn_check).
       (ICP − odom) ÷ 회전 시간 = 그 회전 동안의 쏠림. SLAM 보다 빠르고 지도 품질과 상관없음 → TURN_GAIN 만큼 바로 따라감.
       둘 다 같은 꼴 ("진짜 − odom" 이 초당 얼마) 이라 같은 보정값을 같이 고침.
+      12-20 실물: 회전 한 번의 잡음(±0.7°)이 쏠림(6 s 에 ~1.1°)과 비슷 → 튀는 한 번(2.9°)에 보정값이 0.14 → 0.30 으로 끌려감.
+      → 회전마다 "그때 보정값 + 남은 쏠림" = 자이로의 진짜 쏠림 추정을 쌓고, 최근 TURN_N 번의 중앙값 쪽으로 따라감 (튀는 한 번은 무시됨).
 
   [Pi] python3 -u nodes/system/gyro_learner.py            (explore_all.sh 가 켬)
 """
 import json
 import math
+import statistics
 import time
+from collections import deque
 from pathlib import Path
 
 import rclpy
@@ -35,6 +39,7 @@ JUMP = math.radians(3.0)        # 한 번에 이보다 크게 바뀐 map→odom 
 FIX_MAX = math.radians(1.0)     # rad/s, 보정값 상한 (브리지도 같은 상한)
 TURN_GAIN = 0.3                 # 회전 한 번의 ICP 답은 이만큼만 따라감
 TURN_MIN = math.radians(20)     # 이보다 작은 회전은 안 씀 (짧으면 잡음이 큼)
+TURN_N = 5                      # 최근 이만큼 회전의 중앙값 (12-20)
 AFTER = 1.5                     # s, 멈춘 뒤에도 이만큼은 움직임으로 침 (SLAM 보정이 늦게 옴)
 SAVE = Path.home() / "scr_logs" / "gyro_fix.json"
 
@@ -57,6 +62,7 @@ class GyroLearner(Node):
             self.get_logger().info(f"[gyro] 이어서: 보정값 {math.degrees(self.fix):+.3f} °/s ({SAVE})")
         except Exception:
             self.get_logger().info("[gyro] 처음: 보정값 0")
+        self.turns = deque(maxlen=TURN_N)        # 회전마다 진짜 쏠림 추정 (rad/s) = 그때 보정값 + 남은 쏠림
         self.moved_t = -1e9
         self.prev = None                         # 직전 map→odom 방향
         self.acc, self.span, self.jumps = 0.0, 0.0, 0
@@ -76,12 +82,14 @@ class GyroLearner(Node):
             return
         if abs(real) < TURN_MIN or dur < 1.0:
             return
-        r = wrap(real - odom) / dur                 # rad/s, + = odom 이 덜 돌았다고 믿음
+        r = wrap(real - odom) / dur                 # rad/s, + = odom 이 덜 돌았다고 믿음 (지금 보정값을 넣고도 남은 것)
+        self.turns.append(self.fix + r)             # 자이로의 진짜 쏠림 추정
+        med = statistics.median(self.turns)
         old = self.fix
-        self.fix = max(-FIX_MAX, min(FIX_MAX, self.fix + TURN_GAIN * r))
+        self.fix = max(-FIX_MAX, min(FIX_MAX, self.fix + TURN_GAIN * (med - self.fix)))
         self.get_logger().info(
-            f"[gyro] 회전 {math.degrees(real):+.1f}° (odom {math.degrees(odom):+.1f}°, {dur:.1f} s, ICP) → 쏠림 {math.degrees(r):+.3f} °/s "
-            f"→ 보정값 {math.degrees(old):+.3f} → {math.degrees(self.fix):+.3f} °/s")
+            f"[gyro] 회전 {math.degrees(real):+.1f}° (odom {math.degrees(odom):+.1f}°, {dur:.1f} s, ICP) → 남은 쏠림 {math.degrees(r):+.3f} °/s "
+            f"· 최근 {len(self.turns)}번 중앙값 {math.degrees(med):+.3f} → 보정값 {math.degrees(old):+.3f} → {math.degrees(self.fix):+.3f} °/s")
         self.send()
         self.save()
 
