@@ -1,5 +1,6 @@
 """lidar_odom 의 계산 부분 (ROS 없음) — 시험대에서 바로 씀. 설명은 nodes/navigation/lidar_odom.py 맨 위."""
 import math
+import threading
 
 import icp
 
@@ -36,16 +37,20 @@ class LidarOdom:
         self.wheel = None             # 마지막 스캔 때 바퀴 odom 자세
         self.n = self.n_ok = self.n_weak = self.n_key = 0
         self.last = None              # 마지막 Match
+        self.lock = threading.Lock()  # 12-20: ICP 는 작업 스레드, now() 는 TF 쪽 → 상태 읽고 쓸 때만 잠금 (ICP 계산 중엔 안 잠금)
 
     def on_scan(self, pts, wheel):
         """pts: 몸 좌표 점 (스캔 순서), wheel: 그 스캔 시각의 바퀴 odom 자세. → 이 스캔 때 우리 odom 자세"""
-        self.n += 1
-        if self.key_pts is None:
-            self.key_pts, self.key_pose, self.pose, self.wheel = pts, wheel, wheel, wheel   # 바퀴 odom 에서 이어서 시작
-            return self.pose
-        pred = compose(self.pose, rel(self.wheel, wheel))          # 지난 스캔 (라이다 기준) + 그 뒤 바퀴 움직임
-        guess = rel(self.key_pose, pred)
-        m = icp.match(self.key_pts, pts, guess, min_inlier=MIN_INLIER)
+        with self.lock:
+            self.n += 1
+            if self.key_pts is None:
+                self.key_pts, self.key_pose, self.pose, self.wheel = pts, wheel, wheel, wheel   # 바퀴 odom 에서 이어서 시작
+                return self.pose
+            key_pts, key_pose = self.key_pts, self.key_pose
+            pred = compose(self.pose, rel(self.wheel, wheel))      # 지난 스캔 (라이다 기준) + 그 뒤 바퀴 움직임
+        guess = rel(key_pose, pred)
+        # 12-20: 출발 각도는 odom 하나만 (지난 스캔 + 바퀴라 1° 안팎) — 여러 각도를 다 돌면 Pi 에서 40~400 ms
+        m = icp.match(key_pts, pts, guess, min_inlier=MIN_INLIER, starts=(0.0,))
         self.last = m
         if m.ok:
             self.n_ok += 1
@@ -58,14 +63,16 @@ class LidarOdom:
             cur = (dx, dy, dth)
         else:
             cur = guess
-        self.pose, self.wheel = compose(self.key_pose, cur), wheel
-        if (not m.ok or math.hypot(cur[0], cur[1]) > KEY_D or abs(cur[2]) > KEY_TH or m.inlier < KEY_INLIER):
-            self.key_pts, self.key_pose = pts, self.pose
-            self.n_key += 1
-        return self.pose
+        with self.lock:
+            self.pose, self.wheel = compose(key_pose, cur), wheel
+            if (not m.ok or math.hypot(cur[0], cur[1]) > KEY_D or abs(cur[2]) > KEY_TH or m.inlier < KEY_INLIER):
+                self.key_pts, self.key_pose = pts, self.pose
+                self.n_key += 1
+            return self.pose
 
     def now(self, wheel_now):
         """지금 바퀴 odom 자세 → 지금 우리 odom 자세 (마지막 스캔 + 그 뒤 바퀴 움직임)"""
-        if self.pose is None:
-            return wheel_now
-        return compose(self.pose, rel(self.wheel, wheel_now))
+        with self.lock:
+            if self.pose is None:
+                return wheel_now
+            return compose(self.pose, rel(self.wheel, wheel_now))

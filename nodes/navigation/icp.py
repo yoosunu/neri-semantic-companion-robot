@@ -170,7 +170,7 @@ def _plicp(cur, Q, Nr, tree, x0, iters=30):
     return x, J, r
 
 
-def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None, min_inlier=MIN_INLIER):
+def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None, min_inlier=MIN_INLIER, starts=STARTS_DEG):
     """before, after: 몸 좌표 점 (스캔 순서). guess: odom 이 말한 움직임 (dx, dy, dth). → Match"""
     if len(before) < 30 or len(after) < 30:
         return Match()
@@ -180,7 +180,7 @@ def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None, min_inlier=MIN_INLIE
     Q, Nr = before[rok], rn[rok]
     tree = cKDTree(Q) if cKDTree is not None else None
     best = None
-    for off in STARTS_DEG:                                   # 첫 번째 = odom 그대로. 믿을 만하면 거기서 끝 (12-20 속도)
+    for off in starts:                                   # 첫 번째 = odom 그대로. 믿을 만하면 거기서 끝 (12-20 속도)
         x0 = (guess[0], guess[1], guess[2] + math.radians(off))
         x, J, r = _plicp(after, Q, Nr, tree, x0)
         if J is None:

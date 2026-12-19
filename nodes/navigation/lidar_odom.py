@@ -13,6 +13,9 @@
         통로 ("앞뒤/옆 모름") → 위치는 바퀴, 방향은 라이다. 못 믿음 → 바퀴 움직임으로 이어감 (그리고 기준 갈음).
       스캔 사이 (바퀴 odom 20 Hz 마다) = 마지막 스캔 자세 + 그 뒤 바퀴 움직임 → /odom, TF (Nav2 제어 주기용).
       속도(twist) 는 바퀴 odom 것을 그대로 (움직이나/멈췄나 판단용).
+  12-20 밤 실물: ICP 와 TF 를 한 줄(스레드)에서 하니 ICP 가 늦으면 (평균 20~58 ms, 한 번 413 ms) 그동안 TF 가 끊김 →
+      SLAM·costmap·Nav2·mover 가 "그 시각 위치 없음" (extrapolation) → 길 없음·회전 과다·no_pose 로 탐색 멈춤.
+      → ICP 는 작업 스레드 (가장 최근 스캔만, 바쁘면 건너뜀), TF 는 바퀴 odom 이 올 때마다 마지막 결과로 바로 냄.
   안 하는 것 (나중): 스캔 휨 펴기 (mover 제자리 회전 28 °/s 면 스캔 한 장 동안 2.8°), 기울었을 때 멈추기.
   켜기: robot.launch.py odom_source:=lidar (브리지 odom_topic=wheel_odom, publish_tf=false + 이 노드)
   계산 부분: lidar_odom_core.py (시험: tests/lidar_odom_sim.py)
@@ -20,6 +23,7 @@
 import math
 import os
 import sys
+import threading
 import time
 from collections import deque
 
@@ -54,7 +58,10 @@ class LidarOdomNode(Node):
         self.tfb = TransformBroadcaster(self)
         self.create_subscription(Odometry, "wheel_odom", self.on_wheel, 20)
         self.create_subscription(LaserScan, "scan", self.on_scan, qos_profile_sensor_data)
-        self.t_icp, self.n_old_scan = [], 0
+        self.t_icp, self.n_old_scan, self.n_skip = [], 0, 0
+        self.job = None                              # (몸 좌표 점, 바퀴 자세) — 작업 스레드가 가져갈 가장 최근 스캔
+        self.job_cv = threading.Condition()
+        threading.Thread(target=self.worker, daemon=True).start()
         self.wheel_last = None
         self.create_timer(10.0, self.report)
         self.get_logger().info("[lodom] 시작: /wheel_odom + /scan → /odom, TF odom→base_footprint")
@@ -100,24 +107,44 @@ class LidarOdomNode(Node):
             self.n_old_scan += 1
             return
         pts = icp.to_body(m.ranges, m.angle_min, m.angle_increment, LASER_X, LASER_YAW)
-        t0 = time.monotonic()
-        self.lo.on_scan(pts, w)
-        self.t_icp.append(time.monotonic() - t0)
+        with self.job_cv:                            # 12-20: 계산은 작업 스레드. 아직 못 가져간 스캔이 있으면 새 것으로 바꿈 (건너뜀)
+            if self.job is not None:
+                self.n_skip += 1
+            self.job = (pts, w)
+            self.job_cv.notify()
+
+    def worker(self):
+        while rclpy.ok():
+            with self.job_cv:
+                while self.job is None and rclpy.ok():
+                    self.job_cv.wait(0.5)
+                job, self.job = self.job, None
+            if job is None:
+                continue
+            t0 = time.monotonic()
+            try:
+                self.lo.on_scan(*job)
+            except Exception as e:                   # noqa: BLE001 — 한 장 실패로 odom 이 멈추면 안 됨
+                self.get_logger().error(f"[lodom] ICP 예외 (이 스캔 건너뜀): {e}")
+            self.t_icp.append(time.monotonic() - t0)
 
     def report(self):
         lo = self.lo
         if lo.n == 0:
             self.get_logger().info(f"[lodom] 스캔 아직 없음 (바퀴 기록 {len(self.hist)}개, 너무 옛 스캔 {self.n_old_scan})")
             return
-        ms = 1000 * sum(self.t_icp) / max(1, len(self.t_icp))
+        t = list(self.t_icp)
+        ms = 1000 * sum(t) / max(1, len(t))
+        mx = 1000 * max(t) if t else 0.0
         d = ""
         if self.wheel_last is not None and lo.pose is not None:
             p = lo.now(self.wheel_last)
             d = (f" · 바퀴 odom 과 차이 {math.hypot(p[0] - self.wheel_last[0], p[1] - self.wheel_last[1]) * 100:.1f} cm "
                  f"{math.degrees(core.wrap(p[2] - self.wheel_last[2])):+.1f}°")
         self.get_logger().info(f"[lodom] 스캔 {lo.n} · 믿음 {lo.n_ok} · 통로 {lo.n_weak} · 기준 갈음 {lo.n_key} · "
-                               f"ICP 평균 {ms:.0f} ms{d}")
+                               f"ICP 평균 {ms:.0f} ms 최대 {mx:.0f} ms · 건너뜀 {self.n_skip}{d}")
         self.t_icp.clear()
+        self.n_skip = 0
 
 
 def main():
