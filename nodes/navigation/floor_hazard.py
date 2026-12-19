@@ -287,7 +287,7 @@ class FloorHazard(Node):
         p = ((Tb[0] - x0) * c - (Tb[1] - y0) * s, (Tb[0] - x0) * s + (Tb[1] - y0) * c)
         d = self.drift.update(To, p, time.monotonic())
         if d is not None:
-            self.get_logger().info(f"HAZARD 지역 costmap 지움: map↔odom 어긋남 {d * 100:.1f} cm "
+            self.get_logger().info(f"HAZARD map↔odom 어긋남 {d * 100:.1f} cm{' → 지역 costmap 지움' if DRIFT_CLEAR else ' (지우기 꺼짐, 기록만)'} "
                                    f"(odom {To[0]:+.3f},{To[1]:+.3f},{math.degrees(To[2]):+.1f}°)")
             # 12-16 23:3x: 지우기 끔. 지역 costmap 통째로 지우면 ToF 층도 같이 지워짐 → 옆·뒤로 지나간 의자 다리 표시가 사라져 박음
             #   (그 판 100 s 에 12 번 지움). 기록(보정 시간표)은 그대로 남김. 비전 점이 잠깐 어긋나 남는 쪽이 박는 쪽보다 안전

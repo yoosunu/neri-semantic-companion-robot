@@ -9,6 +9,7 @@
     ICP  = 전·후 스캔끼리 맞춘 움직임 (nodes/navigation/icp.py) — odom 을 출발점으로
     정답 = --map 이 있으면 전·후 스캔을 저장 지도에 맞춘 자리의 차이 (tools/bench/truth_watch.py 와 같은 계산)
   회전마다 "자이로(odom) − ICP" 를 모아서 끝에 눈금·쏠림을 따로 가름 (빨간 화살표의 두 번째 선생님이 될 값)
+  arc:<도> (12-20): 곡선 — 앞으로 V 로 가면서 그 각도만큼 돎 (Nav2 곡선 주행 흉내, 반지름 ≈ 0.3 m). 바퀴 위치가 맞나 보기
   --teach (12-20): 회전마다 mover 처럼 /gyro/turn_check 를 보냄 → gyro_learner 를 켜 두면 이 시험으로 배우기를 볼 수 있음
 """
 import argparse
@@ -36,6 +37,7 @@ from mover import LASER_X, LASER_YAW  # noqa: E402
 
 V, W = 0.07, 0.25        # m/s, rad/s (mover 와 같은 느린 속도)
 SETTLE = 0.5             # s, 멈춘 뒤 쉼
+ARC_R = 0.30             # m, arc 반지름 (0.07 m/s → 0.23 rad/s)
 N_SCANS = 5
 
 
@@ -123,6 +125,9 @@ class Check:
             if kind == "turn":
                 done = abs(d[2]) >= abs(math.radians(amount)) - math.radians(0.5)
                 self.drive(0.0, math.copysign(W, amount))
+            elif kind == "arc":                                    # 앞으로 V, 반지름 ARC_R 로 돎
+                done = abs(d[2]) >= abs(math.radians(amount)) - math.radians(0.5)
+                self.drive(V, math.copysign(V / ARC_R, amount))
             else:
                 done = abs(d[0]) >= abs(amount) - 0.005
                 self.drive(math.copysign(V, amount), 0.0)

@@ -227,6 +227,7 @@ class Mover:
         self.places = places or {}
         self.job = None                      # 지금 이동: Job (위 @dataclass). 없으면 None
         self.scan = None
+        self.ahead_pt = (math.nan, math.nan)
         self.tf = Buffer() # save tf topics during for few secs.
         self.tf_listener = TransformListener(self.tf, node)
         self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
@@ -461,6 +462,7 @@ class Mover:
 
         heading = 0.0 if sign > 0 else math.pi # front: 0, back: pi(180°)
         best = math.inf # init with inf and keep discounting
+        self.ahead_pt = (math.nan, math.nan)                     # 12-20: 가장 가까운 점 (몸 기준) — 막혔을 때 기록용
 
         for i, r in enumerate(m.ranges): # index, r: range
 
@@ -476,8 +478,9 @@ class Mover:
 
             bearing = math.atan2(py, px)                          # 몸 중심에서 그 점을 보는 각도
             off = abs(wrap(bearing - heading))                    # 가는 쪽에서 벗어난 각도
-            if off < LOOK_HALF:
-                best = min(best, math.hypot(px, py))
+            if off < LOOK_HALF and math.hypot(px, py) < best:
+                best = math.hypot(px, py)
+                self.ahead_pt = (px, py)
         return best
 
     # ------------------------------------------------------------------ nav2
@@ -652,6 +655,8 @@ class Mover:
 
         sign = 1.0 if along > 0 else -1.0
         if j.stop.front > 0 and self.nearest_ahead(sign) < j.stop.front:
+            px, py = self.ahead_pt                                                   # 12-20: 집 앞 정지 원인 보기 (무엇이 막았나)
+            self.say(f"앞 막힘: 몸 기준 점 ({px:+.3f}, {py:+.3f}) m · 중심에서 {math.hypot(px, py) * 100:.1f} cm (기준 {j.stop.front * 100:.0f} cm)")
             return self.finish("blocked", abs(along))
         if j.stop.tof and sign > 0 and self.tof_hits("straight") >= TOF_MIN_PTS:     # 뒤는 ToF 가 못 봄
             return self.finish("blocked_tof", abs(along))
