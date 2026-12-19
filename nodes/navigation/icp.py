@@ -170,7 +170,7 @@ def _plicp(cur, Q, Nr, tree, x0, iters=30):
     return x, J, r
 
 
-def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None):
+def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None, min_inlier=MIN_INLIER):
     """before, after: 몸 좌표 점 (스캔 순서). guess: odom 이 말한 움직임 (dx, dy, dth). → Match"""
     if len(before) < 30 or len(after) < 30:
         return Match()
@@ -187,9 +187,9 @@ def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None):
             continue
         rms = float(np.sqrt(np.mean(r ** 2)))
         inl = len(r) / len(after)
-        if best is None or (inl > MIN_INLIER and rms < best[1]) or best[2] <= MIN_INLIER < inl:
+        if best is None or (inl > min_inlier and rms < best[1]) or best[2] <= min_inlier < inl:
             best = (x, rms, inl, J, r)
-        if off == 0.0 and inl > MIN_INLIER and len(r) >= MIN_PAIRS and rms < MAX_RMS / 2:
+        if off == 0.0 and inl > min_inlier and len(r) >= MIN_PAIRS and rms < MAX_RMS / 2:
             break
     if best is None:
         return Match()
@@ -209,4 +209,4 @@ def match(before, after, guess=(0.0, 0.0, 0.0), n_cur=None):
     if H[2, 2] < 1e-6:
         weak.append("회전")
     th = math.atan2(math.sin(x[2]), math.cos(x[2]))
-    return Match(float(x[0]), float(x[1]), th, std, rms, inl, weak, inl > MIN_INLIER and len(r) >= MIN_PAIRS and rms < MAX_RMS)
+    return Match(float(x[0]), float(x[1]), th, std, rms, inl, weak, inl > min_inlier and len(r) >= MIN_PAIRS and rms < MAX_RMS)

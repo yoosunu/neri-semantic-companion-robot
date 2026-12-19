@@ -106,6 +106,11 @@ public:
     push_cap_straight_ = declare_parameter<double>("push_cap_straight", 40.0);
     push_cap_turn_ = declare_parameter<double>("push_cap_turn", 55.0);
     pulse_turn_pwm_ = declare_parameter<double>("pulse_turn_pwm", 65.0);    // v8.6 (11-19): was constexpr 55 → param
+    // v10 (12-20, Claude): lidar odometry. Slow skid-steer arcs fool the gyro (~5° per 90° arc, measured vs map) → nodes/navigation/
+    //   lidar_odom.py makes /odom + TF from scan matching and uses OUR odom only as its first guess. Then we publish on
+    //   odom_topic (wheel_odom) and must NOT publish TF (base_footprint can't have two parents).
+    odom_topic_ = declare_parameter<std::string>("odom_topic", "odom");
+    publish_tf_ = declare_parameter<bool>("publish_tf", true);
 
     // exception
     if (drive_mode_ != "pid" && drive_mode_ != "pwm") {
@@ -133,7 +138,7 @@ public:
 
     // Outputs (up direction).
     // publishers
-    odom_pub_ = create_publisher<nav_msgs::msg::Odometry>("odom", 10);
+    odom_pub_ = create_publisher<nav_msgs::msg::Odometry>(odom_topic_, 10);   // v10: "wheel_odom" when lidar_odom runs
     battery_pub_ = create_publisher<sensor_msgs::msg::BatteryState>("battery_state", 10);
     imu_pub_ = create_publisher<sensor_msgs::msg::Imu>("imu", 20);   // v6 (11-06): raw IMU for touch/bump sensing
     motor_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("motor_out", 20);   // v8: what WE told the motors
@@ -668,6 +673,7 @@ private:
     odom_msg.twist.twist.linear.x = v_;       // velocity, in the robot (child) frame
     odom_msg.twist.twist.angular.z = w_;
     odom_pub_->publish(odom_msg);
+    if (!publish_tf_) {return;}   // v10: lidar_odom publishes odom → base_footprint
 
     geometry_msgs::msg::TransformStamped t;
     t.header.stamp = stamp;
@@ -701,6 +707,8 @@ private:
   std::string drive_mode_{"pid"};
   double pwm_max_{100.0};
   std::string odom_frame_{"odom"};
+  std::string odom_topic_{"odom"};   // v10
+  bool publish_tf_{true};            // v10
   std::string base_frame_{"base_footprint"};   // root frame of the TB3 URDF
 
   // ROS handles (kept as members, otherwise they are destroyed when the constructor ends)

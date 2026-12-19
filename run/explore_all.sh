@@ -2,7 +2,7 @@
 # [Pi] 탐색 한 판 전부 한 번에 (12-15 Jasper: "매번 다 켜는 것 짜증"). 로봇을 집 주머니에 (앞이 바깥) 놓고 실행.
 #   nav(브리지·라이다·SLAM·Nav2) → 위스커 끔 → ToF → 비전(카메라·고개·사령관·바닥·힐끗·이름표·물체·위험물) → 기다림 → explore
 #   bash ~/semantic-companion-robot/run/explore_all.sh [지도이름=room]        끄기: bash ~/semantic-companion-robot/run/stop_all.sh
-#   환경 변수: VISION=0 (비전 안 켬) · WHISKER=1 (위스커 켜 둠) · WAIT=20 (비전 켜고 출발까지 초) · EXPLORE=0 (켜기만, 출발 안 함) · HB=10 (심박 초)
+#   환경 변수: ODOM=lidar (12-20 라이다 odom, 자이로 배우기 안 켬) · VISION=0 (비전 안 켬) · WHISKER=1 (위스커 켜 둠) · WAIT=20 (비전 켜고 출발까지 초) · EXPLORE=0 (켜기만, 출발 안 함) · HB=10 (심박 초)
 #   진행: tmux capture-pane -pt explore | grep -v '^$' | tail -5     기록: logs/lab/explore/last.log, ~/scr_logs/<날짜>/
 R=~/semantic-companion-robot
 NAME=${1:-room}
@@ -13,7 +13,7 @@ say "정리 중"
 bash $R/run/stop_all.sh quiet; pkill -f camera_ros/camera_node 2>/dev/null
 
 say "nav 켜는 중 (브리지 자이로 영점 3 s + SLAM·Nav2)"
-tmux new -d -s nav "bash -ic 'ros2 launch scr_bringup nav.launch.py ugv_port:=/dev/ttyAMA0 2>&1 | tee -ia $LOGD/nav_$STAMP.log; exec bash'"
+tmux new -d -s nav "bash -ic 'ros2 launch scr_bringup nav.launch.py ugv_port:=/dev/ttyAMA0 odom_source:=${ODOM:-wheel} 2>&1 | tee -ia $LOGD/nav_$STAMP.log; exec bash'"
 source ~/scr_ws/install/setup.bash
 for i in $(seq 1 60); do                                  # 고정 35 s 대신: 전역 비용지도가 나오면 준비 끝 (최대 60 s)
   sleep 1
@@ -23,7 +23,7 @@ say "nav 준비 (${i} s)"
 # 12-16 Jasper: "부하가 자꾸 뒤통수 침 → 재는 도구를 늘 켜 두자". 10 s 마다 프로세스별 CPU → $LOGD/heartbeat.jsonl
 tmux new -d -s hb "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/system/heartbeat.py --period ${HB:-10}; exec bash'"
 # 12-17: SLAM 이 브리지를 가르침 (움직일 때 자이로 쏠림 배우기 → /gyro/motion_fix). 기록 $LOGD/gyro_$STAMP.log
-tmux new -d -s gyro "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/system/gyro_learner.py 2>&1 | tee -ia $LOGD/gyro_$STAMP.log; exec bash'"
+[ "${ODOM:-wheel}" = "lidar" ] || tmux new -d -s gyro "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/system/gyro_learner.py 2>&1 | tee -ia $LOGD/gyro_$STAMP.log; exec bash'"
 
 if [ "${WHISKER:-0}" = "0" ]; then
   pkill -f nodes/navigation/whisker.py; sleep 1

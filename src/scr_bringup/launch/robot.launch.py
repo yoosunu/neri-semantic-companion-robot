@@ -2,6 +2,7 @@
 
   ros2 launch scr_bringup robot.launch.py ugv_port:=/dev/ttyXXX
   ros2 launch scr_bringup robot.launch.py ugv_port:=/dev/ttyXXX use_lidar:=false   # 바퀴만 시험
+  ros2 launch scr_bringup robot.launch.py ugv_port:=/dev/ttyXXX odom_source:=lidar  # 12-20 라이다 odom (lidar_odom.py)
 
   켜지는 것                    내는 것
   robot_state_publisher       TF base_footprint → base_link → laser  (scr_description 의 URDF)
@@ -22,7 +23,7 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, ExecuteProcess
 from launch.conditions import IfCondition
 from launch.substitutions import PythonExpression
 from launch.substitutions import Command, LaunchConfiguration
@@ -55,6 +56,13 @@ def generate_launch_description():
                               "11-19 crawl_test (팬틸트 무게): 호 (0.06, ±0.3) 왼쪽 ~60 / 오른쪽 65~70 필요, 55 면 오른쪽 안 돎. 소리 차이 없음. "
                               "브리지는 '회전 마찰' 과 '막힘' 을 구별 못 함 (둘 다 바퀴 안 돎) → 회전은 너그럽게 75, 안전은 직진 40 이 맡음"),
 
+        # 12-20: 저속 스키드 곡선에서 자이로가 90° 마다 ~5° 틀림 (정답 지도 대비) → 라이다로 odom.
+        #   lidar = 브리지는 /wheel_odom 만 (TF 안 냄) + nodes/navigation/lidar_odom.py 가 /odom·TF. wheel = 예전 그대로
+        DeclareLaunchArgument("odom_source", default_value="wheel", description="wheel | lidar (12-20 라이다 odom)"),
+        ExecuteProcess(cmd=["python3", "-u", os.path.expanduser("~/semantic-companion-robot/nodes/navigation/lidar_odom.py")],
+                       output="screen",
+                       condition=IfCondition(PythonExpression(["'", LaunchConfiguration("odom_source"), "' == 'lidar'"]))),
+
         Node(package="robot_state_publisher", executable="robot_state_publisher",
              parameters=[{"robot_description": description}]),
 
@@ -62,7 +70,11 @@ def generate_launch_description():
              parameters=[{"port": ugv_port, "baud": 115200, "track_width": track_width,
                           "drive_mode": LaunchConfiguration("drive_mode"),
                           "push_cap_straight": ParameterValue(LaunchConfiguration("push_cap_straight"), value_type=float),
-                          "push_cap_turn": ParameterValue(LaunchConfiguration("push_cap_turn"), value_type=float)}]),
+                          "push_cap_turn": ParameterValue(LaunchConfiguration("push_cap_turn"), value_type=float),
+                          "odom_topic": PythonExpression(["'wheel_odom' if '", LaunchConfiguration("odom_source"),
+                                                          "' == 'lidar' else 'odom'"]),
+                          "publish_tf": ParameterValue(PythonExpression(["'", LaunchConfiguration("odom_source"),
+                                                                         "' != 'lidar'"]), value_type=bool)}]),
 
         # RPLIDAR C1: Slamtec sllidar_ros2 (src/sllidar_ros2 submodule). 10-28 실측: Standard, 5 kHz, 10.0 Hz, 720 beams.
         #   apt rplidar_ros 2.1.0 (SDK 1.12) 는 C1 에서 "Cannot start scan: 80008002" → 사용 안 함
