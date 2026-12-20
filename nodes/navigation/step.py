@@ -31,7 +31,10 @@ from pathlib import Path
 
 import numpy as np
 import rclpy
+from geometry_msgs.msg import PoseStamped
+from nav2_msgs.action import ComputePathToPose
 from nav_msgs.msg import OccupancyGrid
+from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
@@ -54,7 +57,10 @@ def step_params():
     """12-16 Jasper: 탐색은 "볼 수 있는 분신이 있는 회색" 이 남아 있으면 계속. 크기·걸음 대비로 끝내지 않음.
     보이는 회색이 조금이라도 있으면 후보 (min_gain ≈ 0), 걸음 대비 수확은 거르지 않고 점수(거리 깎기)로 순서만.
     맴돌기는 "모든 시도는 뭔가를 닫는다" 로 막음: 보면 닫힘 / 가서 안 보이면 못 봄으로 배움 / 못 가면 벌점."""
-    return nbv.P(min_dist=STEP_MIN_DIST, min_gain=1e-6, min_rate=0.0)
+    # 12-20 밤 (1220p): 방을 다 본 뒤(아는 넓이 9.9 m²) 0.02~0.03 m² (손바닥 반 장) 회색을 쫓아 집 앞 비싼 자리에서 빼기 ↔ Nav2 막힘을
+    #   10 번 반복. → 몸 크기(발자국 넓이)보다 작은 회색은 갈 이유가 없음: 문턱 = 몸 네모 넓이 (0.26 × 0.24 = 0.06 m²). 다 탈락 = 탐색 끝 → 집
+    b = wiggle.Body()
+    return nbv.P(min_dist=STEP_MIN_DIST, min_gain=(b.front + b.back) * 2 * b.half_w, min_rate=0.0)
 VIEWS_KEEP = 30          # 우리가 직접 그릴 '도착 스캔' 몇 장까지 기억 (SLAM 이 아직 안 넣었을 수 있어서 매번 다시 그림)
 ALLOWED_COST = 99        # Nav2 전역 비용지도 이 이상인 칸에는 분신을 안 세움 (99 = 몸 닿음, 100 = 장애물·가구 semantic)
                          #   비용지도의 회색(−1)은 막지 않음: 12-10 시뮬에서 비용지도가 SLAM 지도보다 늦게 따라와
@@ -154,6 +160,8 @@ class Stepper:
 
     def __init__(self, node, mover, p, debug=None):
         self.node, self.mover, self.p = node, mover, p
+        self.plan_ac = ActionClient(node, ComputePathToPose, "compute_path_to_pose")   # 12-20 밤: 가기 전에 "길 있어?" 묻기
+        self.plan_escaped = False
         self.debug = debug                       # 경로를 주면 발자국마다 ①의 재료(지도·필터·위치)를 .npz 로 남김
         self.map_msg, self.map_t = None, 0.0     # 마지막 /map 과 받은 시각
         self.cost_msg = None
@@ -332,15 +340,58 @@ class Stepper:
             cands = [c for c in cands if (lambda v: v is not None and 0 <= v < ESCAPE_COST)(self.cost_here(c["x"], c["y"]))]
             if len(cands) < n0:
                 self.say(f"못 도는 자리 분신 {n0 - n1}개 · 비싼 자리 (비용 ≥ {ESCAPE_COST}) {n1 - len(cands)}개 뺌")
-        chosen = nbv.pick(cands, self.p, self.trail)
         n_pass = sum(c["gain"] >= self.p.min_gain for c in cands)
         r = StepResult(self.n, n_cands=len(cands), n_pass=n_pass, known=known_area(grid, info), t_think=self.clock() - t0)
+        self.plan_try(list(cands), r, done, grid, info, 0)
+
+    # ------------------------------------------------------------------ 12-20 밤: 가기 전에 Nav2 에 "길 있어?" (운전 없이 경로만)
+    def plan_try(self, cands, r, done, grid, info, n_no):
+        """Jasper: "못 가는 곳 앞에서 왜 깔짝거리냐 — 못 가면 애초에 다른 데를 찍어야지". 지금까지는 고르고 → 일단 가 보고 → 막혀야 알았음.
+        → 점수 순으로 Nav2 경로 계산(ComputePathToPose, 운전 없음, ~0.1 s)을 먼저 물어 길이 없으면 바퀴 안 굴리고 다음 후보.
+        Nav2 가 "길 있음" 이라 한 곳만 감. 장소마다 규칙 없음 (집 입구·침대 옆·의자 사이 다 같은 규칙).
+        전부 "길 없음" 이면 지금 자리(출발 칸)가 막힌 것일 수 있음 → 한 번 빼고 다시 고름, 그래도 없으면 탐색 끝"""
+        chosen = nbv.pick(cands, self.p, self.trail)
         if chosen is None:
+            if n_no and not self.plan_escaped:
+                self.plan_escaped = True
+                self.say(f"후보 {n_no}개 전부 길 없음 → 지금 자리가 막혔을 수 있음, 한 번 빼고 다시 고름")
+                self.n -= 1
+                return self.leave(lambda: self.step(done))
             r.end, r.reason = True, "no_candidate"
             return done(r)
+        if not self.plan_ac.server_is_ready():
+            return self.go_chosen(chosen, r, done, grid, info)
+        g = ComputePathToPose.Goal()
+        g.goal = PoseStamped()
+        g.goal.header.frame_id = "map"
+        g.goal.header.stamp = self.node.get_clock().now().to_msg()
+        g.goal.pose.position.x, g.goal.pose.position.y = float(chosen["x"]), float(chosen["y"])
+        g.goal.pose.orientation.z, g.goal.pose.orientation.w = math.sin(chosen["yaw"] / 2), math.cos(chosen["yaw"] / 2)
+        g.use_start = False
+        nxt = (cands, chosen, r, done, grid, info, n_no)
+        self.plan_ac.send_goal_async(g).add_done_callback(lambda fu: self.on_plan_accepted(fu, nxt))
+
+    def on_plan_accepted(self, fu, nxt):
+        h = fu.result()
+        if h is None or not h.accepted:
+            return self.on_plan(None, nxt)
+        h.get_result_async().add_done_callback(lambda fr: self.on_plan(fr, nxt))
+
+    def on_plan(self, fr, nxt):
+        cands, chosen, r, done, grid, info, n_no = nxt
+        res = fr.result() if fr is not None else None
+        ok = res is not None and res.status == 4 and len(res.result.path.poses) > 0
+        if ok:
+            self.plan_escaped = False
+            return self.go_chosen(chosen, r, done, grid, info)
+        self.say(f"({chosen['x']:+.2f}, {chosen['y']:+.2f}) 보고 {chosen['gain']:.2f} m² → Nav2 길 없음, 안 가고 다음 후보")
+        cands.remove(chosen)
+        self.plan_try(cands, r, done, grid, info, n_no + 1)
+
+    def go_chosen(self, chosen, r, done, grid, info):
         r.reason = "picked"
         r.chosen = {k: chosen[k] for k in ("x", "y", "yaw", "gain", "dist", "util")}
-        self.say(f"#{self.n} 분신 {len(cands)}개 중 ({chosen['x']:+.2f}, {chosen['y']:+.2f}) {math.degrees(chosen['yaw']):.0f}° "
+        self.say(f"#{self.n} 분신 {r.n_cands}개 중 ({chosen['x']:+.2f}, {chosen['y']:+.2f}) {math.degrees(chosen['yaw']):.0f}° "
                  f"보고 {chosen['gain']:.2f} m² · 길 {chosen['dist']:.2f} m · 회전 {math.degrees(chosen['turn']):.0f}° → 감")
         self.job = {"r": r, "done": done, "ids": chosen["ids"], "info": info, "w": grid.shape[1],
                     "known0": known_area(grid, info), "t_go": self.clock(), "settle_since": None, "scan_n0": 0}
@@ -361,6 +412,7 @@ class Stepper:
                 self.save_fail(res.reason, c)                               # 12-20: "길 없음" 순간 비용지도 그림 (원인 보기)
             hard = False                                                    # 12-20 (Jasper): ToF 로 "영영 포기" 안 함 — 일반 벌점만
             t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
+            self.mark_stuck(res)
             self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
             return self.start_settle()
         pose = self.mover.pose()
@@ -410,6 +462,17 @@ class Stepper:
         t = self.tries.record(c["x"], c["y"], False, "far", hard)
         self.say(f"분신에서 {d * 100:.0f} cm 떨어져 끝남 → 못 간 걸로 침{' (ToF 가 앞을 막음 → 확정 포기)' if hard else ''} · "
                  f"이 지역 실패 {t['f']} 성공 {t['s']} (여기서 본 건 그대로 씀)")
+
+    def mark_stuck(self, res):
+        """12-20 밤 (Jasper: "못 가는 곳 앞에서 왜 깔짝거리냐 — 집에 그런 데가 얼마나 많겠냐"): 못 갔을 때 목표만 벌점 주면
+        로봇이 막혀 선 그 자리는 기억 안 함 → 빼기·다음 목표가 또 그 자리로 돌아와 같은 데서 막힘 (1220p 집 앞 10 번).
+        → 막혀 선 자리도 실패로 셈. 두 번 막힌 자리 둘레(0.3 m)는 탐색 목표로도 빼기 자리로도 안 씀 (어디든 같은 규칙)"""
+        e = res.end
+        if e is None:
+            return
+        t = self.tries.record(e.x, e.y, False, "stuck_" + res.reason)
+        if t["f"] >= 2 and t["s"] == 0:
+            self.say(f"({e.x:+.2f}, {e.y:+.2f}) 둘레에서 두 번 막힘 → 이제 목표·빼기 자리로 안 씀")
 
     # ------------------------------------------------------------------ 12-15 빠져나오기 (Nav2 에 넘기기 전)
     def cost_here(self, x, y):
@@ -502,8 +565,8 @@ class Stepper:
                 a = p.yaw + 2 * math.pi * k / ESCAPE_DIRS
                 tx, ty = p.x + r * math.cos(a), p.y + r * math.sin(a)
                 c = self.cost_here(tx, ty)
-                if c is None or c < 0 or c >= ESCAPE_COST:
-                    continue
+                if c is None or c < 0 or c >= ESCAPE_COST or self.tries.chance(tx, ty) == 0.0:
+                    continue                                               # 12-20 밤: 두 번 막힌 자리로는 안 뺌 (같은 데로 빼고 또 막히기 고리)
                 for fwd in (True, False):
                     head = a if fwd else math.atan2(math.sin(a + math.pi), math.cos(a + math.pi))
                     turn = abs(math.atan2(math.sin(head - p.yaw), math.cos(head - p.yaw)))
