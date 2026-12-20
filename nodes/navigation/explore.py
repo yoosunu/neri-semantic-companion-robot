@@ -251,7 +251,9 @@ class Explore:
         self.at_wait()
 
     def find_turn(self):
-        """돌 자리 = 집 축 위 TURN_MIN ~ 대기 자리, 집에서 가까운 쪽부터 몸이 돌 원 여유 ≥ TURN_MARGIN 인 첫 자리 (SLAM 지도, 분신 검사).
+        """돌 자리 = 집 축 위 대기 자리 ~ TURN_MIN, **대기 자리(바깥) 쪽부터** 몸이 돌 원 여유 ≥ TURN_MARGIN 인 첫 자리 (SLAM 지도, 분신 검사).
+        12-20 저녁 (1220i): 집에서 가까운 쪽부터 고르면 여유 3.6 cm 자리 (0.35 m) 에서 돌다 옆으로 14 cm 끌림 → 후진 40 cm 로는
+        다 못 되돌려 집에 −4.2° 비뚤게 들어감. 넓은 바깥에서 돌면 덜 끌리고, 긴 후진이 집 축으로 끌어당길 거리도 생김.
         반환: (x, 여유, 잰 줄) 또는 (None, None, 잰 줄)"""
         if not self.map_msg_ok():
             return self.wait.x, None, "지도 없음"
@@ -259,7 +261,7 @@ class Explore:
         seen = []
         n = int(round((self.wait.x - TURN_MIN) / WAIT_STEP))
         for k in range(n + 1):
-            x = min(TURN_MIN + k * WAIT_STEP, self.wait.x)
+            x = max(self.wait.x - k * WAIT_STEP, TURN_MIN)
             c = circle_clear(grid, info, x, 0.0)
             seen.append(f"{x:.2f}:{c * 100:+.0f}")
             if c >= TURN_MARGIN:
