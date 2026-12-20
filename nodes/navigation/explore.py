@@ -300,7 +300,13 @@ class Explore:
     def on_faced(self, res):
         self.say(f"0° 보기 {res}")
         if not res.ok:
-            return self.stop("0° 로 못 돎")
+            # 12-20 저녁 (1220h): 집 앞 회전이 끌려서 시간 초과 → 판이 집 45 cm 앞에서 멈춤. 한 번 더 돌고,
+            #   그래도 안 되면 후진 직진에 맡김 (직진이 집 축을 따라 방향을 되돌림). 거기서 막히면 그때 "못 들어감"
+            self.face_tries = getattr(self, "face_tries", 0) + 1
+            if self.face_tries == 1:
+                self.say("0° 로 못 돎 → 한 번 더")
+                return self.face_out()
+            self.say("0° 로 또 못 돎 → 후진 직진에 맡김 (직진이 방향을 되돌림)")
         self.say("⑦ 집 축 그대로 후진 (방금 지나온 길)")
         self.mv.go(self.home, "straight", stop=DOCK_STOP, done=self.on_home)
 

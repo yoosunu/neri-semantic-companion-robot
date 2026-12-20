@@ -89,6 +89,7 @@ COAST_SPREAD0 = math.radians(1.0) # 관성 들쭉날쭉 첫 값
 COAST_GAIN = 0.3                  # 한 번 잰 관성을 이만큼 따라감
 COAST_MAX = math.radians(15.0)
 TURN_FIX_MIN = math.radians(1.0)  # 마저 돌기 기준의 바닥 (ICP 잡음 ~0.5°)
+TAP_W = 0.12                      # rad/s, 12-20 저녁: 마저 돌기는 이것보다 느리게 요청 → 브리지 톡톡 (브리지 바닥선 0.13 rad/s 아래, v5.2)
 COAST_FILE = Path.home() / "scr_logs" / "turn_coast.json"
 ICP_ALONG_TOL = 0.01      # m, 직진 앞뒤가 이보다 틀리면 마저. 옆 밀림은 직진으로 못 고침 → 보고만
 ICP_FIXES = 2             # 마저 움직이기 최대 횟수
@@ -191,6 +192,7 @@ class Job:
     move_t0: float = None        # 실제로 움직이기 시작한 시각 (자이로 배우기에 보낼 회전 시간)
     stop_yaw: float = None       # 12-20 turn: 멈추라 한 순간의 odom 방향 (관성 재기)
     seg_yaw: float = None        # 12-20 turn: 이번 회전 조각을 시작한 odom 방향
+    seg_sign: float = None       # 12-20 저녁 turn: 이번 조각 시작 때 남은 각도 부호 (바뀌면 = 넘어감 → 멈춤)
     seg_err: float = None        # 12-20 turn: 그때 남은 각도
 
 @dataclass
@@ -764,7 +766,8 @@ class Mover:
             left = wrap(j.cmd[2] - m.dth)
             self.learn_coast(j, m)
             # 몸이 해낼 수 있는 가장 작은 회전 = 관성 (출발하자마자 멈춰도 그만큼 돎) · 매번 들쭉날쭉한 양의 두 배 → 그보다 작은 차이는 안 쫓음
-            fix_min = max(TURN_FIX_MIN, self.coast, 2.0 * self.coast_spread)
+            fix_min = max(TURN_FIX_MIN, self.coast, 2.0 * self.coast_spread,
+                          j.tol if j.tol is not None else j.stop.yaw_tol)   # 12-20 저녁: 허용값 (TURN_STOP 5°) 안이면 안 쫓음
             if abs(left) <= fix_min or "회전" in m.weak:
                 return self.finish_now("arrived", abs(left))
             self.say(f"ICP: {math.degrees(m.dth):+.2f}° 돌았음 (명령 {math.degrees(j.cmd[2]):+.2f}°) → {math.degrees(left):+.2f}° 마저 "
@@ -782,7 +785,7 @@ class Mover:
             j.tol = ICP_ALONG_TOL                                 # 0.07 m/s × 0.1 s 틱 = 7 mm 씩
         j.fixes += 1
         j.verify_since, j.best, j.best_t = None, None, self.clock()
-        j.seg_yaw = j.stop_yaw = None                            # 새 회전 조각
+        j.seg_yaw = j.stop_yaw = j.seg_sign = None               # 새 회전 조각
 
     def learn_coast(self, j, m):
         """멈추라 한 뒤 더 돈 양 = ICP 로 잰 최종 회전 − 멈추라 한 순간 odom 회전 (12-20). 충분히 속도가 붙은 조각만 배움"""
@@ -794,7 +797,7 @@ class Mover:
             return                                           # 속도가 덜 붙음 → 관성이 다름
         d = 1.0 if seg > 0 else -1.0
         obs = d * wrap(m.dth - wrap(j.stop_yaw - j.o0[2]))   # 멈추라 한 뒤 실제로 더 돈 양 (+ = 더 돎)
-        if not -math.radians(5) < obs < COAST_MAX:
+        if not 0.0 <= obs < COAST_MAX:                       # 12-20 저녁: 덜 돈 것 (음수) = 끌림, 관성 아님 → 안 배움 (1220h: -3.5° → 관성 0)
             return
         old = self.coast
         self.coast_spread += COAST_GAIN * (abs(obs - self.coast) - self.coast_spread)
@@ -814,7 +817,12 @@ class Mover:
             o = self.odom_pose()
             if j.seg_yaw is None and o is not None:
                 j.seg_yaw, j.seg_err = o[2], abs(err)
-            if abs(err) <= self.coast:
+            if j.seg_sign is None:
+                j.seg_sign = 1.0 if err > 0 else -1.0
+            # 12-20 저녁: 관성이 0 으로 배워지면 "남은 각도 ≤ 0" 이라 영영 안 멈추고 좌우로 흔듦 (1220h 집 앞 20 s).
+            #   → 목표를 넘어가면 (남은 각도 부호가 바뀌면) 바로 멈춤. 남은 건 끝의 ICP 가 마저 (톡톡)
+            crossed = (1.0 if err > 0 else -1.0) != j.seg_sign
+            if abs(err) <= self.coast or crossed:
                 j.stop_yaw = o[2] if o is not None else None
                 return self.finish("arrived", abs(err))
             why = self.watchdog(j, abs(err))
@@ -822,7 +830,8 @@ class Mover:
                 return self.finish(why, abs(err))
             if j.stop.tof and self.tof_hits("turn") >= TOF_MIN_PTS:
                 return self.finish("blocked_tof", abs(err))
-            self.drive(0.0, (1.0 if err > 0 else -1.0) * TURN_W)
+            w = TURN_W if j.fixes == 0 else min(TAP_W, K_TURN * abs(err))   # 12-20 저녁: 마저 돌기 = 톡톡 (몇 도를 0.35 로 쫓으면 넘침)
+            self.drive(0.0, (1.0 if err > 0 else -1.0) * w)
             return
         if abs(err) < (j.tol if j.tol is not None else j.stop.yaw_tol):
             return self.finish("arrived", abs(err))
