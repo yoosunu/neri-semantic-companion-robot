@@ -42,7 +42,7 @@ from step import (APPROACH_MIN, APPROACH_STOP, MOVE_STOP, STEP_MIN_DIST, TURN_ST
                   Stepper, TeeLogger, grid_of, log_paths, step_params)
 
 UNDOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0, tilt=False)  # 12-20 밤 tilt 끔 (발닦개). 나오기: 턱에서 10 s 못 가면 멈춤
-DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0, tilt=False)  # 12-20 밤 tilt 끔. 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
+DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0, tilt=False, icp=False)  # 12-20 밤 tilt 끔. icp 끔: 집 통로는 양옆 벽이 나란해 ICP 가 앞뒤를 못 잼 (1220i 7~8 cm 어긋남) → "마저" 가 집을 지나 더 밀었음. 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
 START_TOL, START_YAW_TOL = 0.10, math.radians(10)                       # 처음 자리가 집 (0,0,0) 인지
 OPEN_COST = 30                                                           # 전역 비용지도 (0~100) 이 미만 = 트인 칸 (대기 자리)
 DOCK_TURN_AT = 1.0                                                       # m, 대기 자리 찾기 시작점 (나오기·들어가기 좋은 자리는 이보다 바깥)

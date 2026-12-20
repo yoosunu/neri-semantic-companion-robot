@@ -50,7 +50,7 @@ from sensor_msgs.msg import LaserScan, PointCloud2  # noqa: E402
 SCANS_AFTER = 2          # 도착 뒤 이만큼 스캔을 받으면 ⑤ 끝 (10 Hz → 0.2 s). 첫 장은 멈추는 중일 수 있어서 2장
 SCAN_WAIT = 2.0          # s, 스캔이 안 오면 이만큼만 기다리고 넘어감
 STEP_MIN_DIST = 0.15     # m, step 의 nbv.P.min_dist. 12-16: 0.30 → 0.15 (= no_revisit). 가까운 건 drive_to 가 우리 운전으로 감
-ARRIVE_TOL = 0.15        # m, 12-16 Jasper "완료했는지 신경을 안 씀": 끝난 자리가 고른 분신에서 이보다 멀면 못 간 걸로 침 (벌점)
+ARRIVE_TOL = 0.25        # m, 12-20 밤 0.15 → 0.25: 다가가기를 뺐으니 Nav2 도착 기준(nav2_explore.yaml 0.20) 안이면 도착 (+5 cm 여유). 12-16 Jasper "완료했는지 신경을 안 씀": 끝난 자리가 고른 분신에서 이보다 멀면 못 간 걸로 침 (벌점)
 
 
 def step_params():
@@ -416,7 +416,13 @@ class Stepper:
             self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
             return self.start_settle()
         pose = self.mover.pose()
-        if pose is None or math.hypot(c["x"] - pose.x, c["y"] - pose.y) <= APPROACH_MIN:
+        # 12-20 밤 (Jasper: "왜 costmap 안에 머리를 처박고 그제서야 잘못됐다고 판단해? → 다가가기가 costmap 을 반영하게"):
+        #   Nav2 는 costmap 을 보고 목표 20 cm 앞에서 멈추는데, 다가가기 (돌기 + 직진) 는 앞 라이다 20 cm·ToF 만 보고 남은 길을 밀고 들어감
+        #   → 부풀린 띠 안에서 막히고 그제서야 빼기. → 다가가기 전에 그 직선을 costmap 에 대 봄: 몸이 장애물에 닿거나 (wiggle 선 검사)
+        #   지나는 칸 중 빼기 기준(ESCAPE_COST) 이상이 있으면 안 다가가고 Nav2 가 멈춘 자리를 도착으로 침
+        if pose is not None:
+            self.say(f"이동 끝 자리 비용 {self.cost_here(pose.x, pose.y)} ({res.how})")
+        if pose is None or math.hypot(c["x"] - pose.x, c["y"] - pose.y) <= APPROACH_MIN or not self.approach_ok(pose, c):
             self.arrived()
             return self.final_turn()
         # 앞으로만 다가감 (12-11 규칙: 후진은 우리가 운전대를 뺏어서 지나온 길로 갈 때만 — 집 들어가기 등).
@@ -424,6 +430,25 @@ class Stepper:
         j["line"] = math.atan2(c["y"] - pose.y, c["x"] - pose.x)           # 목표 쪽 방향
         j["in_from"] = (pose.x, pose.y)                                    # 다가가기 시작 = Nav2 가 멈춘 자리 (빼기 목적지)
         self.mover.go(Pose2D(pose.x, pose.y, j["line"]), "turn", stop=TURN_STOP, done=self.on_line_turned)
+
+    def approach_ok(self, pose, c):
+        """다가갈 직선 (지금 자리 → 목표) 이 costmap 에서 괜찮나: 몸 선 검사 ≥ 0 이고, 2.5 cm 마다 비용 < ESCAPE_COST"""
+        if self.cost_msg is None:
+            return True
+        grid, info = self.cost_grid()
+        head = math.atan2(c["y"] - pose.y, c["x"] - pose.x)
+        clear = wiggle.line_clear(grid, info, pose.x, pose.y, c["x"], c["y"], head, unknown_wall=False)[0]
+        d = math.hypot(c["x"] - pose.x, c["y"] - pose.y)
+        worst = 0
+        for i in range(1, int(d / 0.025) + 1):
+            v = self.cost_here(pose.x + (c["x"] - pose.x) * i * 0.025 / d, pose.y + (c["y"] - pose.y) * i * 0.025 / d)
+            if v is not None and v > worst:
+                worst = v
+        ok = clear >= 0.0 and worst < ESCAPE_COST
+        if not ok:
+            self.say(f"다가가기 안 함: 남은 {d * 100:.0f} cm 직선이 costmap 에서 몸 여유 {clear * 100:+.1f} cm · 제일 비싼 칸 {worst} "
+                     f"(기준 {ESCAPE_COST}) → Nav2 가 멈춘 자리를 도착으로")
+        return ok
 
     def on_line_turned(self, res):
         """다가갈 직선에 맞췄으면 straight 로 목표 점까지 (목표 yaw = 그 직선 → mover 의 B 가 직선 위로 끌어당김)"""
