@@ -344,7 +344,7 @@ class Stepper:
         if res.ok:
             pass                                                            # 성공/실패는 다가가기까지 끝난 자리로 판단 (arrived)
         else:                                                               # 12-16: 영영 버리지 않고 벌점 (ToF 가 막힘을 봤으면 확정)
-            if res.reason in ("no_path", "no_progress"):
+            if res.reason in ("no_path", "no_progress", "nav2_stuck"):
                 self.save_fail(res.reason, c)                               # 12-20: "길 없음" 순간 비용지도 그림 (원인 보기)
             hard = False                                                    # 12-20 (Jasper): ToF 로 "영영 포기" 안 함 — 일반 벌점만
             t = self.tries.record(c["x"], c["y"], False, res.reason, hard)

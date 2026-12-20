@@ -38,6 +38,7 @@ import argparse
 import functools
 import json
 import math
+import struct
 import sys
 import traceback
 from collections import deque
@@ -58,7 +59,7 @@ from rclpy.parameter import Parameter
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from rclpy.utilities import remove_ros_args
-from sensor_msgs.msg import LaserScan, PointCloud2
+from sensor_msgs.msg import Imu, LaserScan, PointCloud2, PointField
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
@@ -89,6 +90,10 @@ COAST_SPREAD0 = math.radians(1.0) # 관성 들쭉날쭉 첫 값
 COAST_GAIN = 0.3                  # 한 번 잰 관성을 이만큼 따라감
 COAST_MAX = math.radians(15.0)
 TURN_FIX_MIN = math.radians(1.0)  # 마저 돌기 기준의 바닥 (ICP 잡음 ~0.5°)
+# 12-20 밤 (Jasper): 턱·문턱에 올라타면 멈추고 그 자리를 "못 감" 으로 표시 → step 이 빼고 다른 길. 기준은 위스커 실측 그대로
+#   (whisker.py SLOPE_*, 11-07·08: 평소 ≤ 3.2° / 선 ≤ 2.8° / 올라탄 문턱 5.6~10°). 가속도계는 우리 가속에 속으니 자이로가 조용할 때만 봄
+SLOPE_DEG, SLOPE_QUIET, SLOPE_WIN = 4.0, 3.0, 0.5   # °, °/s (자이로 크기 평균), s
+BUMP_AHEAD, BUMP_HALF, BUMP_STEP = 0.17, 0.12, 0.04   # m, 표시 = 몸 앞 끝(0.13) 바로 앞, 몸 폭만큼 가로줄
 TAP_W = 0.12                      # rad/s, 12-20 저녁: 마저 돌기는 이것보다 느리게 요청 → 브리지 톡톡 (브리지 바닥선 0.13 rad/s 아래, v5.2)
 COAST_FILE = Path.home() / "scr_logs" / "turn_coast.json"
 ICP_ALONG_TOL = 0.01      # m, 직진 앞뒤가 이보다 틀리면 마저. 옆 밀림은 직진으로 못 고침 → 보고만
@@ -123,6 +128,7 @@ class Stop:
     front: float = 0.0           # m, straight: 가는 쪽 이 거리 안에 점이 있으면 blocked (0 = 안 봄)
     tof: bool = True             # straight(앞으로)·turn 중 ToF 가 몸 지나갈 자리에 점을 보면 blocked_tof (12-17)
     icp: bool = True             # straight·turn 끝에 ICP 로 실제 움직임을 재고 남은 만큼 마저 (12-17)
+    tilt: bool = True            # 12-20 밤: 올라타면 (기울기 ≥ SLOPE_DEG) 멈추고 tilt. 집 나오기·들어가기 (발닦개) 는 끔
 
 
 @dataclass
@@ -258,6 +264,10 @@ class Mover:
         self.cm_stop_since = None                            # 12-20: 충돌 감시가 TofStop 으로 세우기 시작한 시각
         if CollisionMonitorState is not None:
             node.create_subscription(CollisionMonitorState, "collision_monitor_state", self.on_cm_state, 10)
+        self.grav, self.grav_ref, self.bump_pts, self.last_v = deque(), None, [], 0.0   # 12-20 밤 기울기 지킴이
+        node.create_subscription(Imu, "imu", self.on_imu, 50)
+        self.bump_pub = node.create_publisher(PointCloud2, "/bump/cloud", 1)
+        node.create_timer(1.0, self.publish_bump)            # 전역 costmap 이 지도 커질 때 층을 새로 만들면 자국이 사라짐 → 1 s 마다 다시
         self.tf = Buffer() # save tf topics during for few secs.
         self.pose_err = ""
         self.tf_listener = TransformListener(self.tf, node)
@@ -382,6 +392,64 @@ class Mover:
         else:
             self.finish(reason, -1.0)
 
+    # ------------------------------------------------------------------ 12-20 밤: 기울기 지킴이 (턱에 올라타면 멈춤 + 표시)
+    @safe
+    def on_imu(self, m):
+        t = self.clock()
+        a, g = m.linear_acceleration, m.angular_velocity
+        self.grav.append((t, a.x, a.y, a.z, math.degrees(math.sqrt(g.x * g.x + g.y * g.y + g.z * g.z))))
+        while self.grav and t - self.grav[0][0] > SLOPE_WIN:
+            self.grav.popleft()
+        if len(self.grav) < 5 or t - self.grav[0][0] < 0.8 * SLOPE_WIN or \
+                sum(x[4] for x in self.grav) / len(self.grav) > SLOPE_QUIET:
+            return                                               # 흔들리는 중 (출발·정지·회전) → 안 봄
+        v = sorted(self.grav, key=lambda x: x[3])[len(self.grav) // 2][1:4]   # 가운데 값 하나 (z 기준)
+        n = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) or 1.0
+        v = (v[0] / n, v[1] / n, v[2] / n)
+        j = self.job
+        if j is None:
+            self.grav_ref = v                                    # 서 있을 때 바닥 자세 = 기준 (매번 새로)
+            return
+        if self.grav_ref is None or not j.stop.tilt or j.cancel or j.verify_since is not None:
+            return
+        d = max(-1.0, min(1.0, sum(p * q for p, q in zip(v, self.grav_ref))))
+        tilt = math.degrees(math.acos(d))
+        if tilt < SLOPE_DEG:
+            return
+        sign = -1.0 if (j.how == "straight" and self.last_v < 0) else 1.0   # Nav2 는 앞으로만
+        self.say(f"기울어짐 {tilt:.1f}° ({j.how}) → 멈춤, {'뒤' if sign < 0 else '앞'} 자리를 '못 감' 으로 표시")
+        self.mark_bump(sign)
+        self.drive(0.0, 0.0)
+        if j.how == "nav2":
+            self.cancel("tilt")
+        else:
+            self.finish_now("tilt", -1.0)
+
+    def mark_bump(self, sign):
+        p = self.pose()
+        if p is None:
+            return
+        c, s = math.cos(p.yaw), math.sin(p.yaw)
+        cx, cy = p.x + sign * BUMP_AHEAD * c, p.y + sign * BUMP_AHEAD * s
+        k = int(round(BUMP_HALF / BUMP_STEP))
+        for i in range(-k, k + 1):
+            o = i * BUMP_STEP
+            self.bump_pts.append((cx - o * s, cy + o * c))
+        self.publish_bump()
+
+    def publish_bump(self):
+        if not self.bump_pts:
+            return
+        m = PointCloud2()
+        m.header.stamp = self.node.get_clock().now().to_msg()
+        m.header.frame_id = "map"
+        m.height, m.width = 1, len(self.bump_pts)
+        m.fields = [PointField(name=n, offset=4 * i, datatype=PointField.FLOAT32, count=1) for i, n in enumerate("xyz")]
+        m.is_bigendian, m.point_step, m.is_dense = False, 12, True
+        m.row_step = 12 * len(self.bump_pts)
+        m.data = b"".join(struct.pack("<fff", float(x), float(y), 0.1) for x, y in self.bump_pts)
+        self.bump_pub.publish(m)
+
     # ------------------------------------------------------------------ 도구
 
     # for exception for busy
@@ -426,6 +494,8 @@ class Mover:
 
         m.twist.linear.x, m.twist.angular.z = float(v), float(w)
         self.cmd_pub.publish(m)
+        if v != 0.0:
+            self.last_v = float(v)
 
     # for reporting
     def report(self, done, result):
@@ -559,6 +629,11 @@ class Mover:
         d = float(fb.feedback.distance_remaining) # distance remaining which is following to the goal
         if self.job is j and d > 0.0:
             self.progress(j, d)
+        # 12-20 밤 (Jasper): Nav2 가 막히면 알리지 않고 자기 복구 (제자리 회전·기다리기·뒤 안 보는 후진, 최대 6 번) 로 오래 섬.
+        #   → 복구를 한 번이라도 시작하면 바로 취소 → step 이 받아 "비싼 자리면 빼기 → 다음 목표"
+        if self.job is j and not j.cancel and int(getattr(fb.feedback, "number_of_recoveries", 0)) > 0:
+            self.say(f"Nav2 복구 시작 (막힘, 남은 {d:.2f} m) → 취소하고 step 에 넘김")
+            self.cancel("nav2_stuck")
         # no exception but ok, errors gonna be caught in upper safe() wrapper
 
     @safe
@@ -678,10 +753,8 @@ class Mover:
                     self.cancel("blocked_tof")
                 return
 
-            # reason for watchdog    
-            why = self.watchdog(j, j.best)
-            if why:
-                self.cancel(why)
+            # 12-20 밤 (Jasper): Nav2 운전엔 시간 제한·"남은 거리 안 줄어듦" 없음. 기어가는 로봇이라 오래 걸릴 수 있고, 못 가는 건
+            #   no_path (Nav2 가 길을 못 짬) 로만 판단. 끼임은 Nav2 자기 진척 확인(20 s 에 3 cm·11°) → 복구 시작 → 아래 on_nav_feedback 이 넘김
             return
 
         # pose: straight / turn    

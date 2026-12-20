@@ -89,7 +89,17 @@ local_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear
         enabled: true
         footprint_clearing_enabled: false
-        observation_sources: semantic
+        observation_sources: semantic bump
+        bump:                            # 12-20 밤: 턱에 올라탄 자리 (mover 기울기 지킴이, /bump/cloud, map 좌표). 안 지움
+          topic: /bump/cloud
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          obstacle_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
         semantic:
           topic: /semantic/cloud
           data_type: "PointCloud2"
@@ -166,7 +176,17 @@ global_costmap:
         plugin: "nav2_costmap_2d::ObstacleLayer"   # 위스커 층과 같은 설정: LiDAR 가 안 지움 (그 위를 빛이 지나가도 발닦개는 거기 있음). 지우기 = /semantic/clear
         enabled: true
         footprint_clearing_enabled: false
-        observation_sources: semantic
+        observation_sources: semantic bump
+        bump:                            # 12-20 밤: 턱에 올라탄 자리 (mover 기울기 지킴이, /bump/cloud, map 좌표). 안 지움
+          topic: /bump/cloud
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 50.0
+          obstacle_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 2.0
+          expected_update_rate: 0.0
         semantic:
           topic: /semantic/cloud
           data_type: "PointCloud2"
