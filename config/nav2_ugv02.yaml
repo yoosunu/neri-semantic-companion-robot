@@ -243,10 +243,16 @@ collision_monitor:                       # 마지막 안전망: 로봇 바로 �
       visualize: true
       polygon_pub_topic: "polygon_tof_stop"
       enabled: true
-      velocity_polygons: ["forward"]
+      velocity_polygons: ["forward", "other"]   # 위에서부터 먼저 맞는 것
       forward:                           # 몸 앞면 (0.14) ~ 8 cm 앞, 몸 폭 (mover 의 TOF_STOP_D 와 같게)
         points: "[[0.22, 0.13], [0.22, -0.13], [0.14, -0.13], [0.14, 0.13]]"
         linear_min: 0.005
+        linear_max: 1.0
+        theta_min: -2.0
+        theta_max: 2.0
+      other:                             # 12-20: 나머지 속도 (정지·회전·후진) — 모든 속도가 어느 칸엔가 속해야 함 ("Velocity is not covered" 경고).
+        points: "[[0.01, 0.01], [0.01, -0.01], [-0.01, -0.01], [-0.01, 0.01]]"   # 몸 한가운데 2 cm → ToF 점이 들어올 일 없음 = 안 막음
+        linear_min: -1.0
         linear_max: 1.0
         theta_min: -2.0
         theta_max: 2.0

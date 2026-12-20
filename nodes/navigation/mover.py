@@ -48,6 +48,10 @@ import rclpy
 import yaml
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav2_msgs.action import NavigateToPose
+try:
+    from nav2_msgs.msg import CollisionMonitorState
+except ImportError:                      # 시험대 (Nav2 없음)
+    CollisionMonitorState = None
 from rclpy.action import ActionClient
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -96,6 +100,11 @@ K_TURN = 1.5             # turn: 남은 각도(rad) × 이것 = 회전 속도 (r
 CANCEL_WAIT = 15.0       # s, Nav2 에 취소를 보냈는데 답이 없으면 우리가 끝냄
 LASER_YAW, LASER_X = math.pi, 0.078   # URDF: 라이다 0° = 로봇 뒤, 차체 중심 앞 7.8 cm
 LOOK_HALF = math.radians(20)          # straight 앞 장애물: 가는 쪽 ±20°
+# 12-20 실물: Nav2 운전 중 충돌 감시 TofStop 이 전진을 막아도 Nav2 는 모르고 계속 앞으로 → 진척 30 s 초과로 실패 (판마다 30 s 씩 서 있음).
+#   → TofStop 으로 TOFSTOP_REPLAN 넘게 서 있으면 같은 목표를 다시 보냄 = 경로를 새로 짬 (ToF 점은 이미 비용지도에 찍혀 있음).
+#   TOFSTOP_TRIES 번 해도 막히면 blocked_tof 로 끝냄 (부른 쪽이 정함).
+TOFSTOP_REPLAN = 1.0       # s
+TOFSTOP_TRIES = 2
 REPLAN_JUMP = 0.20                    # m, nav2: 남은 길이 이만큼 넘게 늘면 Nav2 가 길을 새로 짠 것 (12-15 실물: 의자 우회 중 no_progress)
 MISALIGN_MAX = math.radians(15)       # straight: 목표 방향과 지금 방향이 이만큼 넘게 다르면 거절 (misaligned) → 부르는 쪽이 넓은 곳에서 turn
                                       #   (12-08 Jasper: 초정밀. 가짜 로봇에서 15° 출발 → 도착 옆 0.5 cm, 몸 모서리 최대 2.7 cm)
@@ -167,6 +176,7 @@ class Job:
     handle: object = None        # nav2: Nav2 목표 손잡이 (받아지면 채움, 취소할 때 씀)
     cancel: str = None           # 취소 이유 (cancel() 이 채움)
     cancel_t: float = 0.0        # 취소 보낸 시각
+    replans: int = 0             # 12-20 nav2: TofStop 때문에 목표를 다시 보낸 횟수
     # 12-17 ICP 검사 (straight / turn)
     before: object = None        # "전" 장면 (몸 좌표 점). None 이고 icp 면 pre 단계에서 모음
     o0: tuple = None             # 출발 때 odom 자세 (ICP 출발점 = odom 이 말한 움직임)
@@ -243,6 +253,9 @@ class Mover:
         self.job = None                      # 지금 이동: Job (위 @dataclass). 없으면 None
         self.scan = None
         self.ahead_pt = (math.nan, math.nan)
+        self.cm_stop_since = None                            # 12-20: 충돌 감시가 TofStop 으로 세우기 시작한 시각
+        if CollisionMonitorState is not None:
+            node.create_subscription(CollisionMonitorState, "collision_monitor_state", self.on_cm_state, 10)
         self.tf = Buffer() # save tf topics during for few secs.
         self.tf_listener = TransformListener(self.tf, node)
         self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
@@ -342,6 +355,13 @@ class Mover:
                 j.before = P
                 return
         j.pre_since = self.clock()                              # tick 이 장면을 모을 때까지 안 움직임 (~0.3 s)
+
+    def on_cm_state(self, m):
+        stop = m.action_type == 1 and m.polygon_name == "TofStop"   # 1 = STOP
+        if not stop:
+            self.cm_stop_since = None
+        elif self.cm_stop_since is None:
+            self.cm_stop_since = self.clock()
 
     # when canceling the current movement, either by user or by watchdog
     def cancel(self, reason="canceled"):
@@ -568,6 +588,15 @@ class Mover:
 
         left = j.best if j.best is not None else -1.0 # distance left
 
+        # 12-20: TofStop 으로 다시 보내기 → 끝내지 않고 같은 목표를 새로 보냄 (경로 다시 짜기)
+        if j.cancel == "replan":
+            j.cancel, j.handle, j.best, j.best_t = None, None, None, self.clock()
+            self.cm_stop_since = None
+            pose = self.pose()
+            if pose is None:
+                return self.finish("no_pose", left)
+            return self.start_nav2(pose)
+
         # exception: if the job is canceled, return finish with cancel reason and left distance
         if j.cancel:
             return self.finish(j.cancel, left)
@@ -633,6 +662,16 @@ class Mover:
             if j.cancel:
                 if self.clock() - j.cancel_t > CANCEL_WAIT:
                     self.finish(j.cancel, j.best or -1.0)   # Nav2 가 취소에 답을 안 함
+                return
+
+            # 12-20: TofStop 으로 서 있으면 목표 다시 보내기 (길 새로 짜기), 여러 번 해도 막히면 blocked_tof
+            if j.handle and self.cm_stop_since is not None and self.clock() - self.cm_stop_since > TOFSTOP_REPLAN:
+                if j.replans < TOFSTOP_TRIES:
+                    j.replans += 1
+                    self.say(f"ToF 정지 {self.clock() - self.cm_stop_since:.1f} s → 같은 목표 다시 보냄 (길 새로 짜기, {j.replans}/{TOFSTOP_TRIES})")
+                    self.cancel("replan")
+                else:
+                    self.cancel("blocked_tof")
                 return
 
             # reason for watchdog    

@@ -330,7 +330,7 @@ class Stepper:
         else:                                                               # 12-16: 영영 버리지 않고 벌점 (ToF 가 막힘을 봤으면 확정)
             if res.reason in ("no_path", "no_progress"):
                 self.save_fail(res.reason, c)                               # 12-20: "길 없음" 순간 비용지도 그림 (원인 보기)
-            hard = self.tof_blocked()
+            hard = False                                                    # 12-20 (Jasper): ToF 로 "영영 포기" 안 함 — 일반 벌점만
             t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
             self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
             return self.start_settle()
@@ -377,7 +377,7 @@ class Stepper:
         if d <= ARRIVE_TOL:
             self.tries.record(c["x"], c["y"], True)
             return
-        hard = self.tof_blocked()
+        hard = False                                                        # 12-20: ToF 영구 포기 안 함
         t = self.tries.record(c["x"], c["y"], False, "far", hard)
         self.say(f"분신에서 {d * 100:.0f} cm 떨어져 끝남 → 못 간 걸로 침{' (ToF 가 앞을 막음 → 확정 포기)' if hard else ''} · "
                  f"이 지역 실패 {t['f']} 성공 {t['s']} (여기서 본 건 그대로 씀)")
