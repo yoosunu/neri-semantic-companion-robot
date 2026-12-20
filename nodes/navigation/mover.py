@@ -45,6 +45,7 @@ from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 import rclpy
 import yaml
 from geometry_msgs.msg import PoseStamped, TwistStamped
@@ -92,7 +93,8 @@ COAST_MAX = math.radians(15.0)
 TURN_FIX_MIN = math.radians(1.0)  # 마저 돌기 기준의 바닥 (ICP 잡음 ~0.5°)
 # 12-20 밤 (Jasper): 턱·문턱에 올라타면 멈추고 그 자리를 "못 감" 으로 표시 → step 이 빼고 다른 길. 기준은 위스커 실측 그대로
 #   (whisker.py SLOPE_*, 11-07·08: 평소 ≤ 3.2° / 선 ≤ 2.8° / 올라탄 문턱 5.6~10°). 가속도계는 우리 가속에 속으니 자이로가 조용할 때만 봄
-SLOPE_DEG, SLOPE_QUIET, SLOPE_WIN = 4.0, 3.0, 0.5   # °, °/s (자이로 크기 평균), s
+SLOPE_DEG, SLOPE_QUIET, SLOPE_WIN = 4.0, 3.0, 0.5   # °, °/s (자이로 앞뒤·좌우 크기 평균), s
+LIFT_DEG = 1.8                    # °, 흔들리는 동안 자이로로 쌓인 실제 기울기 (whisker LIFT_DEG, 11-07 평소 ≤ 1.5°)
 BUMP_AHEAD, BUMP_HALF, BUMP_STEP = 0.17, 0.12, 0.04   # m, 표시 = 몸 앞 끝(0.13) 바로 앞, 몸 폭만큼 가로줄
 TAP_W = 0.12                      # rad/s, 12-20 저녁: 마저 돌기는 이것보다 느리게 요청 → 브리지 톡톡 (브리지 바닥선 0.13 rad/s 아래, v5.2)
 COAST_FILE = Path.home() / "scr_logs" / "turn_coast.json"
@@ -265,6 +267,7 @@ class Mover:
         if CollisionMonitorState is not None:
             node.create_subscription(CollisionMonitorState, "collision_monitor_state", self.on_cm_state, 10)
         self.grav, self.grav_ref, self.bump_pts, self.last_v = deque(), None, [], 0.0   # 12-20 밤 기울기 지킴이
+        self.imu_t, self.gbias, self.gtilt, self.tilt_note_t = None, [0.0, 0.0], [0.0, 0.0], 0.0
         node.create_subscription(Imu, "imu", self.on_imu, 50)
         self.bump_pub = node.create_publisher(PointCloud2, "/bump/cloud", 1)
         node.create_timer(1.0, self.publish_bump)            # 전역 costmap 이 지도 커질 때 층을 새로 만들면 자국이 사라짐 → 1 s 마다 다시
@@ -395,31 +398,53 @@ class Mover:
     # ------------------------------------------------------------------ 12-20 밤: 기울기 지킴이 (턱에 올라타면 멈춤 + 표시)
     @safe
     def on_imu(self, m):
-        t = self.clock()
+        """위스커 캡슐 그대로 (11-07·08, whisker.py check_lift·check_slope):
+          흔들림은 빨리 왔다 돌아가고, 올라선 건 기운 채 남는다 → 흔들리는 동안(자이로 앞뒤·좌우가 조용하지 않음)엔 판정 안 함.
+          흔들림 동안 자이로로 실제로 몸이 기운 각을 쌓고 (가속도계와 달리 우리 가속에 안 속음), 잦아들면 가속도(중력 방향)로 자세를 봄.
+          올라탐 = 가속도 자세가 출발 전보다 SLOPE_DEG 이상 기움 **그리고** 자이로로 쌓은 실제 기울기도 LIFT_DEG 이상.
+          12-20 밤 1220n: 가속도만 봤더니 출발 0.5 s 의 밀기(가속)에 4.7°·5.1° 고스트 2번 → 자이로 확인을 붙임"""
+        st = m.header.stamp
+        t = st.sec + st.nanosec * 1e-9 if st.sec else self.clock()     # 위스커 교훈: IMU 찍힌 시각으로 (처리 시각이면 dt ≈ 0)
+        dt = 0.05 if self.imu_t is None else min(0.2, max(0.0, t - self.imu_t))
+        self.imu_t = t
         a, g = m.linear_acceleration, m.angular_velocity
-        self.grav.append((t, a.x, a.y, a.z, math.degrees(math.sqrt(g.x * g.x + g.y * g.y + g.z * g.z))))
+        gx, gy = math.degrees(g.x) - self.gbias[0], math.degrees(g.y) - self.gbias[1]
+        self.grav.append((t, a.x, a.y, a.z, math.hypot(gx, gy)))
         while self.grav and t - self.grav[0][0] > SLOPE_WIN:
             self.grav.popleft()
-        if len(self.grav) < 5 or t - self.grav[0][0] < 0.8 * SLOPE_WIN or \
-                sum(x[4] for x in self.grav) / len(self.grav) > SLOPE_QUIET:
-            return                                               # 흔들리는 중 (출발·정지·회전) → 안 봄
-        v = sorted(self.grav, key=lambda x: x[3])[len(self.grav) // 2][1:4]   # 가운데 값 하나 (z 기준)
-        n = math.sqrt(v[0] ** 2 + v[1] ** 2 + v[2] ** 2) or 1.0
-        v = (v[0] / n, v[1] / n, v[2] / n)
+        full = len(self.grav) >= 5 and t - self.grav[0][0] >= 0.8 * SLOPE_WIN
+        quiet = full and sum(x[4] for x in self.grav) / len(self.grav) < SLOPE_QUIET
         j = self.job
-        if j is None:
-            self.grav_ref = v                                    # 서 있을 때 바닥 자세 = 기준 (매번 새로)
+        if not quiet:                                            # 흔들리는 중: 실제 기운 각만 쌓음
+            self.gtilt[0] += gx * dt
+            self.gtilt[1] += gy * dt
+            return
+        arr = np.array([x[1:4] for x in self.grav])
+        v = np.median(arr, axis=0)                               # 축마다 가운데 값 (튄 샘플 하나에 안 끌려감)
+        v = v / max(float(np.linalg.norm(v)), 1e-6)
+        if j is None:                                            # 서 있음 = 출발 전 자세 (매번 새로) + 자이로 영점 + 쌓은 기울기 0
+            self.grav_ref = v
+            self.gbias = [0.9 * b + 0.1 * (b + d) for b, d in zip(self.gbias, (gx, gy))]
+            self.gtilt = [0.0, 0.0]
             return
         if self.grav_ref is None or not j.stop.tilt or j.cancel or j.verify_since is not None:
             return
-        d = max(-1.0, min(1.0, sum(p * q for p, q in zip(v, self.grav_ref))))
-        tilt = math.degrees(math.acos(d))
+        tilt = math.degrees(math.acos(float(np.clip(np.dot(v, self.grav_ref), -1.0, 1.0))))
+        lift = math.hypot(*self.gtilt)
+        if tilt < SLOPE_DEG / 2:
+            self.gtilt = [0.0, 0.0]                              # 자세가 바닥으로 돌아옴 → 흔들림 동안 쌓인 건 다 되돌아온 것 (자이로 잡음 안 쌓이게)
         if tilt < SLOPE_DEG:
             return
+        if lift < LIFT_DEG:
+            if self.clock() - self.tilt_note_t > 2.0:
+                self.tilt_note_t = self.clock()
+                self.say(f"가속도 기울기 {tilt:.1f}° 지만 자이로로 실제 기운 건 {lift:.1f}° → 우리 가속 (무시)")
+            return
         sign = -1.0 if (j.how == "straight" and self.last_v < 0) else 1.0   # Nav2 는 앞으로만
-        self.say(f"기울어짐 {tilt:.1f}° ({j.how}) → 멈춤, {'뒤' if sign < 0 else '앞'} 자리를 '못 감' 으로 표시")
+        self.say(f"올라탐: 자세 {tilt:.1f}° · 자이로로 기운 각 {lift:.1f}° ({j.how}) → 멈춤, {'뒤' if sign < 0 else '앞'} 자리를 '못 감' 으로 표시")
         self.mark_bump(sign)
         self.drive(0.0, 0.0)
+        self.gtilt = [0.0, 0.0]
         if j.how == "nav2":
             self.cancel("tilt")
         else:
