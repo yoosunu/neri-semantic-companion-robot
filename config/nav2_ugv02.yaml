@@ -24,7 +24,16 @@ controller_server:
                                          #       방 안 이동엔 10 cm 충분. 정밀이 필요한 도킹은 별도 접근 제어 (지도 좌표 아님)
       yaw_goal_tolerance: 0.25           # [rad] 14°
     FollowPath:
-      plugin: "nav2_mppi_controller::MPPIController"
+      # 12-20 밤 (Jasper): 느린 호(0.25 rad/s)로 돌면 안쪽 바퀴가 바닥선 아래 → 바깥 바퀴가 끌고 미끄러지며 크게 돎 (ToF 상자 피할 때 거의 붙음).
+      #   → RotationShim: 경로 방향과 45° 넘게 다르면 먼저 제자리에서 빠르게 돌려 맞추고 MPPI 에 넘김 (mover 의 "확 돌고 → 직진" 과 같게)
+      plugin: "nav2_rotation_shim_controller::RotationShimController"
+      primary_controller: "nav2_mppi_controller::MPPIController"
+      angular_dist_threshold: 0.785      # [rad] 45° 넘게 틀어졌으면 제자리 회전 먼저
+      forward_sampling_distance: 0.5     # [m] 경로에서 이만큼 앞 점의 방향을 봄
+      rotate_to_heading_angular_vel: 0.35   # [rad/s] mover TURN_W 와 같음 (실물에서 재고 관성 배운 값)
+      max_angular_accel: 0.6             # [rad/s²] velocity_smoother 회전 가속과 같게
+      simulate_ahead_time: 1.0           # [s] 돌기 전에 이만큼 돌아도 안 부딪히나 costmap 으로 확인
+      rotate_to_goal_heading: false      # 도착 방향은 안 맞춤 (탐색 모드), 마무리는 mover
       motion_model: "DiffDrive"          # 스키드 스티어도 제어 모델은 차동 구동으로 근사
       time_steps: 30
       model_dt: 0.1
@@ -33,7 +42,7 @@ controller_server:
       vx_min: 0.0                        # 11-10 후진 금지 (Jasper: "후진은 특이상황에서만"). −0.05 = 바닥선이라 후진+회전이면 안쪽 바퀴가
                                          #   바닥선 아래 → 한 바퀴로 몸을 끌고 돌아야 함 → 안 움직임 → 거실 "뒤로 안 움직임" 고스트 5곳 (11-08 23:57).
                                          #   방향 바꾸기는 제자리 회전, 빼기는 Whisker 탈출이 맡음. (10-24 시뮬 땐 갇힘 방지로 −0.05 허용)
-      wz_max: 0.25                       # [rad/s] 11-04 0.4 → 0.25: 회전 = 바퀴 끌림 = 소음. 180° ≈ 13 s. 10-31 땐 0.8
+      wz_max: 0.35                       # [rad/s] 12-20 밤 0.25 → 0.35 (안쪽 바퀴가 바닥선 아래로 덜 떨어지게, RotationShim 과 같게). 11-04 0.4 → 0.25: 회전 = 바퀴 끌림 = 소음. 180° ≈ 13 s. 10-31 땐 0.8
       critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "GoalAngleCritic",
                 "PathAlignCritic", "PathFollowCritic", "PathAngleCritic", "PreferForwardCritic"]
       CostCritic:                        # 12-15 몸을 네모(footprint)로 봄. 기본(false)은 중심 칸 + 동그라미(지름 35 cm) →
@@ -42,8 +51,8 @@ controller_server:
 
 velocity_smoother:                       # 출발·정지를 부드럽게 (Jasper 10-31: "엑셀 천천히, 브레이크 나눠 밟기")
   ros__parameters:
-    max_velocity: [0.08, 0.0, 0.25]      # 11-03 기어가기 (MPPI 와 같은 상한), 11-04 회전 0.25
-    min_velocity: [0.0, 0.0, -0.25]      # 11-10 후진 금지 (MPPI vx_min 과 같게). Nav2 복구 "backup" 도 사실상 꺼짐 → 빼기는 Whisker
+    max_velocity: [0.08, 0.0, 0.35]      # 11-03 기어가기 (MPPI 와 같은 상한), 11-04 회전 0.25 → 12-20 밤 0.35
+    min_velocity: [0.0, 0.0, -0.35]      # 11-10 후진 금지 (MPPI vx_min 과 같게). Nav2 복구 "backup" 도 사실상 꺼짐 → 빼기는 Whisker
     max_accel: [0.15, 0.0, 0.6]          # [m/s², -, rad/s²] 0 → 0.08 m/s 약 0.5 s (출발 밀기는 브리지가 따로 함)
     max_decel: [-0.3, 0.0, -1.0]
 
