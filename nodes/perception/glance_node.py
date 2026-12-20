@@ -320,12 +320,19 @@ class GlanceNode(Node):
            마스크가 있으면 (YOLOE seg): 후보 점에서 마스크까지 거리 ≤ mask_px. 없으면 (YOLO26): 상자 아래쪽 bottom_frac 안"""
         per = collections.defaultdict(list)
         alldet = []
-        cx, cy = int(round(cpx[0])), int(round(cpx[1]))
+        # 12-20 밤: 후보 점이 화면에 안 맺히면 (투영이 NaN/무한) int() 에서 노드가 죽었음 (house_1220 탐색 중, 그 뒤 물건 기록 멈춤).
+        #   → 후보 점 맞추기는 건너뛰고 (best 없음 = "?"), 검출은 그대로 돌려 같은 화면의 다른 물건(extras)은 살림
+        ok_px = all(math.isfinite(float(v)) for v in cpx[:2])
+        if not ok_px:
+            self.get_logger().warn(f"GLANCE 후보 점이 화면 밖/계산 안 됨 ({cpx[0]}, {cpx[1]}) → 이름 맞추기 건너뜀 (검출은 함)")
+        cx, cy = (int(round(cpx[0])), int(round(cpx[1]))) if ok_px else (0, 0)
         for bgr, _ in frames:
             dets = model.detect(bgr, masks=True)
             if body is not None:
                 dets = [d for d in dets if not self.is_body(d, body)]        # 자기 몸 (몸통·LiDAR) 은 처음부터 뺌
             alldet.append(dets)
+            if not ok_px:
+                continue
             got = {}
             for d in dets:
                 name, sc, bx, by, bw, bh = d[:6]
