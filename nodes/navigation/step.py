@@ -319,6 +319,14 @@ class Stepper:
                     c["gain"] = 0.0                                         # 문턱에서 떨어지게
         if n_pen:
             self.say(f"벌점 받은 분신 {n_pen}개 · {self.tries.summary()}")
+        # 12-20 밤 (Jasper): 좁은 틈에 비집고 들어가 한참 깔짝거림 → "제자리에서 한 바퀴 돌 수 없는 자리는 안 감" (돌아 나올 수 있어야 함).
+        #   둘러보기 자리(look_spot)와 같은 기준: costmap 장애물에 몸 모서리 원이 안 닿음. 못 돌 자리의 회색은 다른 자리에서 봄
+        if self.cost_msg is not None:
+            cgrid, cinfo = self.cost_grid()
+            n0 = len(cands)
+            cands = [c for c in cands if wiggle.circle_clear(cgrid, cinfo, c["x"], c["y"], unknown_wall=False) >= 0.0]
+            if len(cands) < n0:
+                self.say(f"못 도는 자리 분신 {n0 - len(cands)}개 뺌")
         chosen = nbv.pick(cands, self.p, self.trail)
         n_pass = sum(c["gain"] >= self.p.min_gain for c in cands)
         r = StepResult(self.n, n_cands=len(cands), n_pass=n_pass, known=known_area(grid, info), t_think=self.clock() - t0)
