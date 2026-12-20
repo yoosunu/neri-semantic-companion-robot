@@ -15,6 +15,8 @@ bash $R/run/stop_all.sh quiet; pkill -f camera_ros/camera_node 2>/dev/null
 say "nav 켜는 중 (브리지 자이로 영점 3 s + SLAM·Nav2)"
 tmux new -d -s nav "bash -ic 'ros2 launch scr_bringup nav.launch.py ugv_port:=/dev/ttyAMA0 odom_source:=${ODOM:-wheel} 2>&1 | tee -ia $LOGD/nav_$STAMP.log; exec bash'"
 source ~/scr_ws/install/setup.bash
+# 12-20: 가구·위험물 격자 (/semantic/grid) 를 floor_hazard 가 냄 → 이게 없으면 전역 비용지도가 안 나옴 ("no map received") → 비전과 상관없이 먼저 켬
+tmux new -d -s hazard "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/floor_hazard.py 2>&1 | tee -ia $LOGD/hazard_$STAMP.log; exec bash'"
 for i in $(seq 1 60); do                                  # 고정 35 s 대신: 전역 비용지도가 나오면 준비 끝 (최대 60 s)
   sleep 1
   timeout 2 ros2 topic echo --once /global_costmap/costmap --field info.width >/dev/null 2>&1 && break
@@ -41,7 +43,6 @@ if [ "${VISION:-1}" = "1" ]; then
   tmux new -d -s inspect "bash -ic 'source ~/scr_ws/install/setup.bash; ~/yolo_venv/bin/python -u $R/nodes/perception/glance_node.py --ros-args -p stream_port:=8086 -p yoloe_model:=$HOME/models/yoloe-26s-seg-home.onnx; exec bash'"
   tmux new -d -s labels "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/perception/semantic_markers.py; exec bash'"
   tmux new -d -s world "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/world_model.py 2>&1 | tee -ia $LOGD/world_$STAMP.log; exec bash'"
-  tmux new -d -s hazard "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/floor_hazard.py 2>&1 | tee -ia $LOGD/hazard_$STAMP.log; exec bash'"
   say "비전 켬 → ${WAIT:-20} s 기다림 (고개 돌려 보고 발닦개·침대를 칠할 시간)"
   sleep ${WAIT:-20}
 fi
