@@ -325,8 +325,13 @@ class Stepper:
             cgrid, cinfo = self.cost_grid()
             n0 = len(cands)
             cands = [c for c in cands if wiggle.circle_clear(cgrid, cinfo, c["x"], c["y"], unknown_wall=False) >= 0.0]
+            n1 = len(cands)
+            # 12-20 밤 (Jasper: 좁은 곳을 10 번 비집고 들어갔다 나옴): 도착하면 "비싼 자리 → 빼기" 가 걸릴 자리를 목표로 고르면
+            #   가서 → 빼고 → 또 그 근처를 고르고 → 또 빼기 (1220o 침대 옆 구석, 비용 74·80). 빼는 기준과 고르는 기준이 어긋난 것.
+            #   → 빼기 기준(ESCAPE_COST) 이상인 자리는 목표로 안 고름. 거기 회색은 싼 자리에서 라이다가 들여다봄
+            cands = [c for c in cands if (lambda v: v is not None and 0 <= v < ESCAPE_COST)(self.cost_here(c["x"], c["y"]))]
             if len(cands) < n0:
-                self.say(f"못 도는 자리 분신 {n0 - len(cands)}개 뺌")
+                self.say(f"못 도는 자리 분신 {n0 - n1}개 · 비싼 자리 (비용 ≥ {ESCAPE_COST}) {n1 - len(cands)}개 뺌")
         chosen = nbv.pick(cands, self.p, self.trail)
         n_pass = sum(c["gain"] >= self.p.min_gain for c in cands)
         r = StepResult(self.n, n_cands=len(cands), n_pass=n_pass, known=known_area(grid, info), t_think=self.clock() - t0)
