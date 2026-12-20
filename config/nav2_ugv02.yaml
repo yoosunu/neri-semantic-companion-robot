@@ -62,6 +62,25 @@ behavior_server:                         # 복구 동작 (spin / backup) 도 기
     min_rotational_vel: 0.15             # 원본 0.4. 제자리 회전 바닥선 0.13 위
     rotational_acc_lim: 1.0
 
+planner_server:                          # 12-20 밤: NavFn → Smac 2D. NavFn 은 좁은 데서 출발하면 "Failed to create a plan from potential when a
+  ros__parameters:                       #   legal potential was found" (길은 있다고 계산하고 선을 못 뽑음) → (2.19, 0.59) 에서 모든 목표·집 가는 길 실패 (1220s).
+    planner_plugins: ["GridBased"]       #   Smac 2D 는 같은 costmap 에서 A* 로 칸을 직접 따라감 (선 뽑기 단계 없음). 이름 GridBased 그대로 (BT·step 길 묻기가 이 이름을 씀)
+    GridBased:
+      plugin: "nav2_smac_planner::SmacPlanner2D"
+      tolerance: 0.25                    # [m] 목표 칸이 막혔으면 이 안의 가장 가까운 칸까지 (NavFn 0.5 는 막힌 목표 근처까지 밀고 갔음)
+      downsample_costmap: false
+      allow_unknown: true                # 모르는 칸도 지나감 (탐색)
+      max_iterations: 1000000
+      max_on_approach_iterations: 1000
+      max_planning_time: 2.0             # [s] Pi 에서 방 크기면 충분
+      cost_travel_multiplier: 2.0        # 비싼 칸(부풀린 띠)을 이만큼 더 꺼림 → 벽에서 떨어진 길
+      use_final_approach_orientation: false
+      smoother:
+        max_iterations: 1000
+        w_smooth: 0.3
+        w_data: 0.2
+        tolerance: 1.0e-10
+
 local_costmap:
   local_costmap:
     ros__parameters:
