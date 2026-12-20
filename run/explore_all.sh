@@ -44,6 +44,7 @@ if [ "${VISION:-1}" = "1" ]; then
   tmux new -d -s floor "bash -ic 'python3 -u $R/nodes/perception/floor_perception.py --ros-args -p stream_port:=8085; exec bash'"
   tmux new -d -s inspect "bash -ic 'source ~/scr_ws/install/setup.bash; ~/yolo_venv/bin/python -u $R/nodes/perception/glance_node.py --ros-args -p stream_port:=8086 -p yoloe_model:=$HOME/models/yoloe-26s-seg-home.onnx; exec bash'"
   tmux new -d -s labels "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/perception/semantic_markers.py; exec bash'"
+  tmux new -d -s room "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/perception/room_memory.py; exec bash'"   # 12-20 밤: 이 집 물건 8 종 기억 (/room/objects, ~/scr_logs/<날짜>/room_objects_*.json)
   tmux new -d -s world "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/world_model.py 2>&1 | tee -ia $LOGD/world_$STAMP.log; exec bash'"
   say "비전 켬 → ${WAIT:-20} s 기다림 (고개 돌려 보고 발닦개·침대를 칠할 시간)"
   sleep ${WAIT:-20}
