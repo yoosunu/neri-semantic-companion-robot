@@ -19,7 +19,9 @@ source ~/scr_ws/install/setup.bash
 tmux new -d -s hazard "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/navigation/floor_hazard.py 2>&1 | tee -ia $LOGD/hazard_$STAMP.log; exec bash'"
 for i in $(seq 1 60); do                                  # 고정 35 s 대신: 전역 비용지도가 나오면 준비 끝 (최대 60 s)
   sleep 1
-  timeout 2 ros2 topic echo --once /global_costmap/costmap --field info.width >/dev/null 2>&1 && break
+  # 12-20: ros2 topic echo 가 Pi 에서 2 s 안에 못 끝나 매번 실패 → 3 분을 다 기다렸음. nav 화면에서 전역 비용지도의
+  #   정적 층 (SLAM 지도) 이 들어왔는지로 봄. 12-20 저녁 가구 격자 층 되돌림 → 정적 층 하나
+  [ "$(tmux capture-pane -J -pt nav -S -2000 | grep -a -c 'global_costmap.*Resizing static layer')" -ge 1 ] && break
 done
 say "nav 준비 (${i} s)"
 # 12-16 Jasper: "부하가 자꾸 뒤통수 침 → 재는 도구를 늘 켜 두자". 10 s 마다 프로세스별 CPU → $LOGD/heartbeat.jsonl
