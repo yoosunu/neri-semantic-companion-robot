@@ -64,6 +64,7 @@ MOVE_STOP = Stop(timeout=90.0, no_progress=30.0)
 TURN_STOP = Stop(timeout=20.0, no_progress=10.0, yaw_tol=math.radians(5))    # 도착 뒤 방향 맞추기 (5° 안)
 APPROACH_MIN = 0.05      # m, Nav2 도착 뒤 목표까지 이보다 멀면 우리가 다가감
 APPROACH_STOP = Stop(tol=0.03, timeout=15.0, no_progress=8.0, front=0.20)  # straight 다가가기 (몸 중심 20 cm 안에 점 → blocked)
+POSE_WAIT = 5.0          # s, 12-20 저녁: 위치(TF)를 못 찾아도 이만큼은 다시 해 봄 (한 번 실패로 판 끝내지 않기)
 ESCAPE_COST = 50         # Nav2 에 넘기기 전 지금 자리 전역 비용이 이 이상이면 먼저 빠져나옴 (12-15 Jasper: "비싼 곳이면 일단 나와야 상식")
 ESCAPE_NEAR = 0.10       # m, 마지막 다가가기 끝 자리에서 이 안에 있을 때만 "들어온 길로 빼기" (아니면 어떻게 왔는지 모름 → v0 는 그냥 Nav2)
 ESCAPE_STOP = Stop(tol=0.03, timeout=20.0, no_progress=6.0, front=0.0)   # 빼기 = 들어온 직선 그대로 후진 (지나온 길, 뒤는 안 봄)
@@ -281,7 +282,22 @@ class Stepper:
             return done(StepResult(self.n, reason="no_map"))
         pose = self.mover.pose()
         if pose is None:
+            # 12-20 저녁: 위치를 한 번 못 찾았다고 판을 끝내지 않음 (1220c·e·f 셋 다 회전 막힘 직후 no_pose 한 번으로 끝남).
+            #   0.5 s 마다 다시, POSE_WAIT 동안 못 찾으면 그때 끝. 이유(TF 오류 글)는 로그에
+            self.n -= 1
+            self.pose_miss = getattr(self, "pose_miss", 0) + 1
+            self.say(f"위치 모름 {self.pose_miss}번째: {self.mover.pose_err}")
+            if self.pose_miss * 0.5 < POSE_WAIT:
+                t = None
+                def again():
+                    t.cancel()
+                    self.step(done)
+                t = self.node.create_timer(0.5, again)
+                return
+            self.pose_miss = 0
+            self.n += 1
             return done(StepResult(self.n, reason="no_pose"))
+        self.pose_miss = 0
         t0 = self.clock()
         if not self.trail:
             self.trail.append((pose.x, pose.y))                             # 출발 자리도 "서 봤던 자리"

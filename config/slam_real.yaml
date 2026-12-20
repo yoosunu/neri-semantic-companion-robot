@@ -14,5 +14,6 @@ slam_toolbox:
     minimum_travel_distance: 0.15
     minimum_travel_heading: 0.035        # 2°
     minimum_time_interval: 0.1           # 기본 0.5 s → 회전 중엔 라이다 한 장마다 (10 Hz)
-    scan_topic: /scan_still              # 12-20: 돌 때 찍힌 (휜) 스캔은 빼고 (nodes/navigation/scan_gate.py) — 지도 두꺼움
+    scan_topic: /scan_deskew             # 12-20 저녁: /scan_still 대신 매 장 펴서 (scan_gate.py + deskew.py). SLAM 은 받은 스캔 시각으로 map→odom 을 찍음 → 돌 때 스캔을 안 주면
+                                         #   map 위치가 회전 내내 얼고 (회전이 안 멈춤), 10 s 넘게 돌면 TF 기억(10 s)을 넘어 no_pose (1220c·e·f)
     max_laser_range: 12.0                # [m] 기본 20 → RPLIDAR C1 사양 12 m (11-06 slam 경고 "exceeds the capabilities")

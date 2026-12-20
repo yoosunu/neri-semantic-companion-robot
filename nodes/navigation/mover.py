@@ -257,6 +257,7 @@ class Mover:
         if CollisionMonitorState is not None:
             node.create_subscription(CollisionMonitorState, "collision_monitor_state", self.on_cm_state, 10)
         self.tf = Buffer() # save tf topics during for few secs.
+        self.pose_err = ""
         self.tf_listener = TransformListener(self.tf, node)
         self.nav = ActionClient(node, NavigateToPose, "navigate_to_pose")
         self.cmd_pub = node.create_publisher(TwistStamped, "cmd_vel", 10)
@@ -280,7 +281,8 @@ class Mover:
         try:
             t = self.tf.lookup_transform("map", "base_footprint", Time()) # map에서 보면 base_footprint는 Time() 시점에 어디에 있나. Time(): 가장 최근 값(TF의 경우 관례)
             # map: 원점 = SLAM 시작 자리, base_footprint: 로봇 몸 기준점 => 바퀴 사이 바닥 한 가운데.
-        except Exception: # exceptions when TF never arrived (just started, SLAM not up). bridge dead → no exception, returns the last (stale) pose
+        except Exception as e: # exceptions when TF never arrived (just started, SLAM not up). bridge dead → no exception, returns the last (stale) pose
+            self.pose_err = str(e).splitlines()[0][:160]   # 12-20 저녁: no_pose 로 판이 끝난 이유를 남김 (3 판 연속, 원인 미상)
             return None # can return reason for no_pose
             
         q = t.transform.rotation # quaternion: qx, qy, qz, qw
