@@ -77,6 +77,12 @@ def bt_without_clearing(out="/tmp/nav2_bt_no_clear.xml"):
                               "PipelineSequence") and len(ch) == 0:
                     el.remove(ch)
     prune(tree.getroot())
+    # 12-20 밤: 경로 따라가기(FollowPath) 실패 뒤 "한 번 더" 를 없앰 — 지우기를 빼서 그냥 같은 걸 다시 함. 이 재시도는 복구 횟수에
+    #   안 잡혀 mover 가 두 번째 실패(진척 확인 20 s × 2)까지 못 봄 → 89 s 대기 (1220t #2·#3). 0 = 첫 실패에 바로 복구 → mover 가 넘겨받음
+    for el in tree.getroot().iter("RecoveryNode"):
+        if el.get("name") == "FollowPath":
+            el.set("number_of_retries", "0")
+            print("[nav] 행동 트리: FollowPath 재시도 1 → 0")
     tree.write(out, encoding="unicode")
     print(f"[nav] 행동 트리: costmap 지우기 {removed[0]} 개 뺌 → {out}")
     return out

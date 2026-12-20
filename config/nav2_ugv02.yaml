@@ -17,7 +17,7 @@ controller_server:
       plugin: "nav2_controller::PoseProgressChecker"   # 위치 + 방향 둘 다 봄 → 톡톡 회전도 진척으로 인정
       required_movement_radius: 0.03     # [m]   원본 0.1
       required_movement_angle: 0.2       # [rad] ≈ 11°
-      movement_time_allowance: 20.0      # [s] 10 → 20: 기어가는 속도에서 제자리 180° 회전이 10초를 넘음 (0.3 rad/s ≈ 10 s)
+      movement_time_allowance: 10.0      # [s] 12-20 밤 20 → 10: RotationShim 0.35 rad/s 면 180° ≈ 9 s. 끼면 10 s 에 넘김. (11-04: 10 → 20, 기어가는 회전 180° 가 10 s 넘었음)
     goal_checker:
       xy_goal_tolerance: 0.10            # [m]   11-04 0.15 → 0.08 → 0.10 (둘 다 맴돌기) → 톡톡 밀기 후 0.08 (4/4 성공, 실제 0.05~0.08,
                                          #       단 한 구간 69 s: MPPI 가 목표 앞에서 x·z 를 ± 로 깔짝 = 톡톡 52회) → 0.10.
