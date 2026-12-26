@@ -7,4 +7,6 @@
 global_costmap:
   global_costmap:
     ros__parameters:
-      rolling_window: true
+      rolling_window: false    # 12-27 실물 (새 집): true(12 m 창) 면 로봇에서 6 m 넘는 후보·집 앞이 창 밖 → 후보 202 개 전부 "길 없음" →
+                               #   탐색 끝·집 못 찾음 (new_1227a). 실물 탐색 목표는 SLAM 지도 안(회색)이라 지도 크기를 따라가는 게 맞음.
+                               #   위 10-22 이유(아직 안 그린 곳 목표)는 시뮬 투어 얘기. 다시 문제 되면 width/height 를 키우는 쪽으로
