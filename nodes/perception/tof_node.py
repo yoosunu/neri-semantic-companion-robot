@@ -40,6 +40,8 @@ FLOOR_MAX_STD = 0.03      # m, 기준표에서 흔들림이 이보다 큰 칸은
 MIN_H, MAX_H = 0.02, 0.30 # m, 바닥 아닌 칸: 이 높이 사이면 장애물 (0.30 ≈ 팬틸트 머리)
 MAX_RANGE = 1.0           # m, 이보다 먼 점은 안 씀 (칸이 굵어짐: 1 m 에서 ~10 cm. 12-15: 1.2 → 1.0, 1 m 넘는 위 칸 흔들림 29~63 cm)
 CONFIRM_MM = 50           # 2장 연속 같은 칸 거리 차 이 안이면 같은 것
+CLIFF_N = 3               # 12-27 내리막: 바닥 칸이 이만큼 연속 장 "기준보다 멀거나 값 없음" 이어야 낭떠러지 (~0.5 s, 그동안 4 cm 감)
+CLIFF_MIN_CELLS = 2       #   그리고 한 장에 이만큼 이상 칸이 같이 그래야 (칸 하나 튀는 값·검은 얼룩 하나로는 안 막음)
 FLOOR_FILE = os.path.expanduser("~/scr_logs/tof_floor.json")
 
 
@@ -152,7 +154,7 @@ def main():
              f"가까움 기준 {np.nanmin(np.where(is_floor, margin, np.nan)) * 100:.1f}~{np.nanmax(np.where(is_floor, margin, np.nan)) * 100:.1f} cm")
 
     s = open_sensor()
-    state = {"prev": None, "n": 0, "obs": 0, "t": time.time()}
+    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
 
     def tick():
         g = read(s)
@@ -161,7 +163,16 @@ def main():
         valid = ~np.isnan(g)
         h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
         near_floor = is_floor & valid & (g < base - margin) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
-        free_floor = is_floor & valid & ~near_floor                      # 바닥 칸: 평소대로 바닥
+        # 12-27 내리막 (Jasper: 현관으로 고꾸라지지 않게 — ToF 를 산 이유의 절반): 바닥 칸인데 기준보다 margin 넘게 멀거나 값이 안 옴
+        #   = 바닥이 꺼짐. 전엔 이걸 "평소 바닥" 으로 쳐서 /tof/clear 로 그 자리를 비웠음 (길을 터 줌).
+        #   CLIFF_N 장 연속 + 한 장에 CLIFF_MIN_CELLS 칸 이상일 때만 → 그 칸의 "원래 바닥 자리" 에 장애물 점 (costmap tof_layer 가 막고, mover 도 멈춤)
+        far = is_floor & ((valid & (np.nan_to_num(g, nan=0.0) > base + margin)) | ~valid)
+        cc = state["cliff_cnt"]
+        cc[:] = np.where(far, cc + 1, 0)
+        cliff = far & (cc >= CLIFF_N)
+        if cliff.sum() < CLIFF_MIN_CELLS:
+            cliff = np.zeros_like(cliff)
+        free_floor = is_floor & valid & ~near_floor & ~far               # 바닥 칸: 평소대로 바닥 (꺼진 칸은 안 비움)
         body = ~is_floor & valid & (h > MIN_H) & (h < MAX_H) & (g < MAX_RANGE)
         obs = near_floor | body
         prev = state["prev"]                                             # 지난 장의 장애물 칸 거리 (아니면 nan)
@@ -173,16 +184,24 @@ def main():
         hdr = Header(stamp=node.get_clock().now().to_msg(), frame_id="tof_link")
         z_obs = np.maximum(g * tan_a, -TOF_Z + MIN_H + 0.01)            # 바닥 칸 장애물도 높이 ≥ 3 cm 로 (층 높이 필터 통과)
         pts = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), float(z_obs[r, c])) for r, c in zip(*np.nonzero(ok))]
+        z_cliff = -TOF_Z + MIN_H + 0.01                                  # 바닥 위 3 cm (층 높이 필터 통과)
+        cl = [(float(base[r, c]), float(base[r, c] * tan_b[r, c]), z_cliff) for r, c in zip(*np.nonzero(cliff))]
+        pts += cl
         clr = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), -TOF_Z) for r, c in zip(*np.nonzero(free_floor))]
         pub_pts.publish(point_cloud2.create_cloud_xyz32(hdr, pts))
         pub_clr.publish(point_cloud2.create_cloud_xyz32(hdr, clr))
         state["n"] += 1
         state["obs"] += len(pts)
+        state["cliff"] += len(cl)
+        if cl and state.get("cliff_said", 0) < time.time() - 1.0:
+            state["cliff_said"] = time.time()
+            log.warn(f"낭떠러지 {len(cl)} 칸 (가장 가까운 바닥 자리 {min(p[0] for p in cl) * 100:.0f} cm 앞)")
         if time.time() - state["t"] >= 5.0:
             near = [p[0] for p in pts]
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
+                     + (f" · 낭떠러지 점 평균 {state['cliff'] / max(state['n'], 1):.1f}개" if state["cliff"] else "")
                      + (f" · 가장 가까움 {min(near) * 100:.0f} cm" if near else ""))
-            state.update(n=0, obs=0, t=time.time())
+            state.update(n=0, obs=0, cliff=0, t=time.time())
 
     node.create_timer(0.01, tick)
     try:
