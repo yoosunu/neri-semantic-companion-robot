@@ -163,16 +163,18 @@ def main():
         valid = ~np.isnan(g)
         h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
         near_floor = is_floor & valid & (g < base - margin) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
-        # 12-27 내리막 (Jasper: 현관으로 고꾸라지지 않게 — ToF 를 산 이유의 절반): 바닥 칸인데 기준보다 margin 넘게 멀거나 값이 안 옴
+        # 12-27 내리막 (Jasper: 현관으로 고꾸라지지 않게 — ToF 를 산 이유의 절반): 바닥 칸인데 기준보다 margin 넘게 멂
         #   = 바닥이 꺼짐. 전엔 이걸 "평소 바닥" 으로 쳐서 /tof/clear 로 그 자리를 비웠음 (길을 터 줌).
         #   CLIFF_N 장 연속 + 한 장에 CLIFF_MIN_CELLS 칸 이상일 때만 → 그 칸의 "원래 바닥 자리" 에 장애물 점 (costmap tof_layer 가 막고, mover 도 멈춤)
-        far = is_floor & ((valid & (np.nan_to_num(g, nan=0.0) > base + margin)) | ~valid)
+        # 12-27 실측: 진짜 턱(현관)은 값이 "기준보다 멀게" 옴 ([5,6] 42→61, [5,7] 43→71 cm). "값 없음" 은 멀쩡한 복도에서도
+        #   시야 끝 칸(6·7열 4·5줄)이 계속 내서 오탐 → 값 없음은 낭떠러지로 안 침
+        far = is_floor & valid & (np.nan_to_num(g, nan=0.0) > base + margin)
         cc = state["cliff_cnt"]
         cc[:] = np.where(far, cc + 1, 0)
         cliff = far & (cc >= CLIFF_N)
         if cliff.sum() < CLIFF_MIN_CELLS:
             cliff = np.zeros_like(cliff)
-        free_floor = is_floor & valid & ~near_floor & ~far               # 바닥 칸: 평소대로 바닥 (꺼진 칸은 안 비움)
+        free_floor = is_floor & valid & ~near_floor & ~far               # 바닥 칸: 평소대로 바닥 (꺼진 칸은 안 비움, 값 없는 칸도 안 비움)
         body = ~is_floor & valid & (h > MIN_H) & (h < MAX_H) & (g < MAX_RANGE)
         obs = near_floor | body
         prev = state["prev"]                                             # 지난 장의 장애물 칸 거리 (아니면 nan)
