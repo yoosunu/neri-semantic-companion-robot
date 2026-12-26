@@ -195,7 +195,9 @@ def main():
         state["cliff"] += len(cl)
         if cl and state.get("cliff_said", 0) < time.time() - 1.0:
             state["cliff_said"] = time.time()
-            log.warn(f"낭떠러지 {len(cl)} 칸 (가장 가까운 바닥 자리 {min(p[0] for p in cl) * 100:.0f} cm 앞)")
+            why = " ".join(f"[{r},{c}] 기준 {base[r, c] * 100:.0f}→{'없음' if np.isnan(g[r, c]) else f'{g[r, c] * 100:.0f}'}"
+                           for r, c in zip(*np.nonzero(cliff)))   # 12-27 오탐 가르기: 멀어서인지 값이 없어서인지
+            log.warn(f"낭떠러지 {len(cl)} 칸 (가장 가까운 바닥 자리 {min(p[0] for p in cl) * 100:.0f} cm 앞) | 칸 [줄,열] 기준→지금 cm: {why}")
         if time.time() - state["t"] >= 5.0:
             near = [p[0] for p in pts]
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
