@@ -200,6 +200,14 @@ def main():
             why = " ".join(f"[{r},{c}] 기준 {base[r, c] * 100:.0f}→{'없음' if np.isnan(g[r, c]) else f'{g[r, c] * 100:.0f}'}"
                            for r, c in zip(*np.nonzero(cliff)))   # 12-27 오탐 가르기: 멀어서인지 값이 없어서인지
             log.warn(f"낭떠러지 {len(cl)} 칸 (가장 가까운 바닥 자리 {min(p[0] for p in cl) * 100:.0f} cm 앞) | 칸 [줄,열] 기준→지금 cm: {why}")
+        if time.time() - state["t"] >= 5.0 and os.environ.get("TOF_DEBUG"):
+            # 12-27 디버그 (TOF_DEBUG=1): 바닥 칸 줄마다 "기준→지금" cm, 값 없음 = --, 낭떠러지 후보(멀게) 는 * 표시
+            for r in range(8):
+                if is_floor[r].any():
+                    row = " ".join("   .   " if not is_floor[r, c] else
+                                   f"{base[r, c] * 100:3.0f}→{'--' if np.isnan(g[r, c]) else f'{g[r, c] * 100:.0f}'}{'*' if far[r, c] else ' '}"
+                                   for c in range(8))
+                    log.info(f"바닥 줄 {r}: {row}")
         if time.time() - state["t"] >= 5.0:
             near = [p[0] for p in pts]
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
