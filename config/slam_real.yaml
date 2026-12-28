@@ -17,3 +17,7 @@ slam_toolbox:
     scan_topic: /scan_deskew             # 12-20 저녁: /scan_still 대신 매 장 펴서 (scan_gate.py + deskew.py). SLAM 은 받은 스캔 시각으로 map→odom 을 찍음 → 돌 때 스캔을 안 주면
                                          #   map 위치가 회전 내내 얼고 (회전이 안 멈춤), 10 s 넘게 돌면 TF 기억(10 s)을 넘어 no_pose (1220c·e·f)
     max_laser_range: 12.0                # [m] 기본 20 → RPLIDAR C1 사양 12 m (11-06 slam 경고 "exceeds the capabilities")
+    # 12-28 새 집 (new_1228a): 돌아왔을 때 "전에 본 곳" 을 찾는 범위 (한 변 [m], 가운데가 지금 추정 위치). 기본 8.0 = ±4 m
+    #   → 3 m 옆의 비슷한 방을 같은 방으로 보고 두 방을 겹친 것으로 보임 (09:58 방 2 개 → 10:00 1 개, 집 앞 막힘).
+    #   3.0 = ±1.5 m. 대가: 위치가 1.5 m 넘게 틀어지면 루프로 못 고침. 효과는 실물 확인 전
+    loop_search_space_dimension: 3.0
