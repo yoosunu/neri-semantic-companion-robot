@@ -65,14 +65,15 @@ from std_msgs.msg import String
 from tf2_ros import Buffer, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "system"))
 import icp  # noqa: E402
+from mounts import TOF_X  # noqa: E402  (12-28 센서 자리는 한 곳에만)
 
 STRAIGHT_V = 0.07        # m/s, 똑바로 가기 속도 (0.05 아래는 브리지가 톡톡 모드)
 TURN_W_MAX, TURN_W_MIN = 0.5, 0.15   # rad/s, 돌기 (0.13 아래는 브리지가 톡톡 모드)
 K_YAW, K_SIDE = 1.5, 3.0  # straight: 방향 오차·옆 밀림을 되돌리는 세기 (조정 대상)
 # 12-17 Jasper: 우리가 직접 하는 움직임에도 ToF 가 지켜야 함 (침대 안쪽으로 돌다가 박음 — 그땐 출발 전 wiggle 판단 뒤 눈 감고 돌았음).
 #   ToF 점 (tof_node, tof_link 기준, 장애물 점만) 이 몸이 지나갈 자리에 들어오면 멈추고 blocked_tof. 다음 행동은 부른 쪽이 정함.
-TOF_X = 0.13              # m, tof_link 위치 (base_footprint 앞 13 cm, tof_node 의 static TF 와 같게)
 BODY_FRONT, BODY_HALF_W = 0.14, 0.13   # m, 몸 앞면 (중심에서), 몸 반폭 (24 cm / 2 + 1 cm)
 TOF_STOP_D = 0.08         # m, 직진: 앞면에서 이 거리 안 몸 폭 띠에 점 → 멈춤 (0.07 m/s × ToF 늦음 ~0.35 s ≈ 2.5 cm + 여유)
 TOF_TURN_R = 0.21         # m, 회전: 몸 모서리가 쓰는 원 (반지름 0.19) + 2 cm 안 점 → 멈춤

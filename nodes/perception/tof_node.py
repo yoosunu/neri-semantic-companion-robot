@@ -25,14 +25,19 @@ import os
 import signal
 import sys
 import time
+from collections import deque
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "system"))
+import tof_overlap  # noqa: E402
+from mounts import TOF_AHEAD_OF_LASER, TOF_X, TOF_Z  # noqa: E402
 
 ROT = 3                   # np.rot90 횟수 (11-17 손 가리기: 위 = 위, 왼 = 로봇 왼쪽)
 VALID = (5, 9)            # target_status 믿는 값
 FOV = math.radians(45.0)  # 위아래·좌우 시야 (8 칸 → 칸당 5.6°)
-TOF_X = 0.13              # m, base_footprint → 센서 (앞판 정중앙. 차체 앞 끝 0.126 + 보드 ≈ 0.13, 줄자 확인 안 함)
-TOF_Z = 0.081             # m, 바닥 → 센서 (11-17 바닥 줄로 계산 8.1 / 7.8)
+SCAN_NEAR = 0.15          # s, 겹침 검사에 쓸 스캔은 ToF 가 찍힌 때와 이 안 (회전 중 다른 때 스캔이면 벽이 옆으로 밀림)
 FLOOR_ZONE_H = 0.04       # m, 기준표에서 이 높이 아래에 닿은 칸 = 바닥 칸
 FLOOR_MARGIN = 0.03       # m, 바닥 칸이 기준보다 이만큼 넘게 가까우면 장애물 (12-14 체중계 9~14 cm 가까움)
 FLOOR_SIGMA = 3.0         #   단, 그 칸 흔들림(std) × 이것이 더 크면 그걸로 (12-15 기준표: 아래 줄 0.2~0.5 cm, 세 번째 줄 1.3~1.8 cm → ~5 cm)
@@ -73,7 +78,7 @@ def open_sensor(hz=RANGING_HZ):
 
 
 def read(s):
-    """→ (8×8 거리, 이 장이 찍힌 지 몇 초 됐나). 새 장이 없으면 None
+    """→ (8×8 거리, 이 장이 찍힌 지 몇 초 됐나, 기록용 원본). 새 장이 없으면 None
 
     12-28 규칙 1 (docs/design/sensor-rules.md): 찍힌 순간이 기준. 숫자를 박지 않고 장마다 잼:
       늦음 = 읽는 데 걸린 시간 (I2C, 매번 잼) + 재는 주기 하나 (재는 중간까지 반 주기 + 읽기 전 기다린 평균 반 주기)
@@ -85,7 +90,11 @@ def read(s):
     read_time = time.monotonic() - t_read
     age = read_time + 1.0 / RANGING_HZ
     grid = to_grid(list(np.array(dt.distance_mm).flatten()), list(np.array(dt.target_status).flatten()))
-    return grid, age
+    # 기록용 (/tof/raw): 못 믿는 칸도 그대로. [늦음 s] + 거리 64 (m) + 상태 64, 둘 다 회전한 8×8 의 줄 순서
+    raw_dist = np.rot90(np.array(dt.distance_mm, dtype=float).flatten()[:64].reshape(8, 8) / 1000.0, ROT)
+    raw_status = np.rot90(np.array(dt.target_status, dtype=float).flatten()[:64].reshape(8, 8), ROT)
+    raw = [age] + raw_dist.flatten().tolist() + raw_status.flatten().tolist()
+    return grid, age, raw
 
 
 def calibrate(secs):
@@ -131,11 +140,15 @@ def main():
 
     import rclpy
     from geometry_msgs.msg import TransformStamped
+    from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
     from rclpy.duration import Duration
+    from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
-    from sensor_msgs.msg import PointCloud2
+    from rclpy.qos import qos_profile_sensor_data
+    from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan, PointCloud2
     from sensor_msgs_py import point_cloud2
-    from std_msgs.msg import Header
+    from std_msgs.msg import Float32MultiArray, Header
     from tf2_ros import StaticTransformBroadcaster
 
     if not os.path.exists(FLOOR_FILE):
@@ -154,6 +167,28 @@ def main():
     log = node.get_logger()
     pub_pts = node.create_publisher(PointCloud2, "tof/points", 5)
     pub_clr = node.create_publisher(PointCloud2, "tof/clear", 5)
+    pub_raw = node.create_publisher(Float32MultiArray, "tof/raw", 5)       # 12-28 녹화용: 센서 탓 / 자리 탓 / 비용지도 탓 가르기
+    scans = deque(maxlen=10)                                           # (시각 s, 스캔) 최근 1 s
+    # ToF 읽기가 ~0.15 s 씩 줄을 막음 → 같은 줄에서 받으면 스캔이 밀려 옛것만 남음 → 스캔은 따로 받음
+    node.create_subscription(LaserScan, "scan_deskew",
+                             lambda m: scans.append((Time.from_msg(m.header.stamp).nanoseconds * 1e-9, m)), qos_profile_sensor_data,
+                             callback_group=MutuallyExclusiveCallbackGroup())
+
+    def drop_known_walls(points, seen_at):
+        """라이다가 이미 아는 벽 점을 뺌 (tof_overlap.py). 가까운 때의 스캔이 없으면 안 뺌 (모르면 남김)"""
+        recent = list(scans)
+        if not points:
+            return points
+        if not recent:
+            state["no_scan"] += 1
+            return points
+        t_scan, m = min(recent, key=lambda ts: abs(ts[0] - seen_at))
+        if abs(t_scan - seen_at) > SCAN_NEAR:
+            state["no_scan"] += 1
+            return points
+        bearing, dist = tof_overlap.scan_polar(m.ranges, m.angle_min, m.angle_increment)
+        return [p for p in points if not tof_overlap.is_known_wall(p[0] + TOF_AHEAD_OF_LASER, p[1], bearing, dist)]
+
     tfb = StaticTransformBroadcaster(node)
     t = TransformStamped()
     t.header.stamp = node.get_clock().now().to_msg()
@@ -165,13 +200,14 @@ def main():
              f"가까움 기준 {np.nanmin(np.where(is_floor, margin, np.nan)) * 100:.1f}~{np.nanmax(np.where(is_floor, margin, np.nan)) * 100:.1f} cm")
 
     s = open_sensor()
-    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "age": 0.0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
+    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "age": 0.0, "wall": 0, "no_scan": 0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
 
     def tick():
         got = read(s)
         if got is None:
             return
-        g, age = got
+        g, age, raw = got
+        pub_raw.publish(Float32MultiArray(data=raw))
         t_seen = node.get_clock().now() - Duration(seconds=age)       # 이 장이 찍힌 시각
         valid = ~np.isnan(g)
         h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
@@ -199,6 +235,9 @@ def main():
         hdr = Header(stamp=t_seen.to_msg(), frame_id="tof_link")
         z_obs = np.maximum(g * tan_a, -TOF_Z + MIN_H + 0.01)            # 바닥 칸 장애물도 높이 ≥ 3 cm 로 (층 높이 필터 통과)
         pts = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), float(z_obs[r, c])) for r, c in zip(*np.nonzero(ok))]
+        n_before = len(pts)
+        pts = drop_known_walls(pts, t_seen.nanoseconds * 1e-9)
+        state["wall"] += n_before - len(pts)
         z_cliff = -TOF_Z + MIN_H + 0.01                                  # 바닥 위 3 cm (층 높이 필터 통과)
         cl = [(float(base[r, c]), float(base[r, c] * tan_b[r, c]), z_cliff) for r, c in zip(*np.nonzero(cliff))]
         pts += cl
@@ -225,14 +264,18 @@ def main():
         if time.time() - state["t"] >= 5.0:
             near = [p[0] for p in pts]
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
+                     + f" · 벽이라 버림 {state['wall'] / max(state['n'], 1):.1f}개"
+                     + (f" · 맞는 스캔 없음 {state['no_scan']}장" if state["no_scan"] else "")
                      + f" · 늦음 {state['age'] / max(state['n'], 1):.2f} s"
                      + (f" · 낭떠러지 점 평균 {state['cliff'] / max(state['n'], 1):.1f}개" if state["cliff"] else "")
                      + (f" · 가장 가까움 {min(near) * 100:.0f} cm" if near else ""))
-            state.update(n=0, obs=0, cliff=0, age=0.0, t=time.time())
+            state.update(n=0, obs=0, cliff=0, age=0.0, wall=0, no_scan=0, t=time.time())
 
     node.create_timer(0.01, tick)
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
