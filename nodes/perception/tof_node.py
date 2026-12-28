@@ -42,6 +42,7 @@ MAX_RANGE = 1.0           # m, 이보다 먼 점은 안 씀 (칸이 굵어짐: 1
 CONFIRM_MM = 50           # 2장 연속 같은 칸 거리 차 이 안이면 같은 것
 CLIFF_N = 3               # 12-27 내리막: 바닥 칸이 이만큼 연속 장 "기준보다 멀거나 값 없음" 이어야 낭떠러지 (~0.5 s, 그동안 4 cm 감)
 CLIFF_MIN_CELLS = 2       #   그리고 한 장에 이만큼 이상 칸이 같이 그래야 (칸 하나 튀는 값·검은 얼룩 하나로는 안 막음)
+RANGING_HZ = 15           # 센서에 시킨 재는 빠르기 (실제로 읽는 건 I2C 때문에 5~8 Hz)
 FLOOR_FILE = os.path.expanduser("~/scr_logs/tof_floor.json")
 
 
@@ -61,7 +62,7 @@ def to_grid(dist, stat):
     return np.rot90(d, ROT)
 
 
-def open_sensor(hz=15):
+def open_sensor(hz=RANGING_HZ):
     import vl53l5cx_ctypes as vl
     print("ToF 켜는 중 (펌웨어 올림, 수 초)...", flush=True)
     s = vl.VL53L5CX()
@@ -72,10 +73,19 @@ def open_sensor(hz=15):
 
 
 def read(s):
+    """→ (8×8 거리, 이 장이 찍힌 지 몇 초 됐나). 새 장이 없으면 None
+
+    12-28 규칙 1 (docs/design/sensor-rules.md): 찍힌 순간이 기준. 숫자를 박지 않고 장마다 잼:
+      늦음 = 읽는 데 걸린 시간 (I2C, 매번 잼) + 재는 주기 하나 (재는 중간까지 반 주기 + 읽기 전 기다린 평균 반 주기)
+    12-20 녹화 (돌 때 ToF 점을 라이다 벽에 맞춤) 로 따로 구한 늦음 = 0.20 s (0.15~0.25)"""
     if not s.data_ready():
         return None
+    t_read = time.monotonic()
     dt = s.get_data()
-    return to_grid(list(np.array(dt.distance_mm).flatten()), list(np.array(dt.target_status).flatten()))
+    read_time = time.monotonic() - t_read
+    age = read_time + 1.0 / RANGING_HZ
+    grid = to_grid(list(np.array(dt.distance_mm).flatten()), list(np.array(dt.target_status).flatten()))
+    return grid, age
 
 
 def calibrate(secs):
@@ -85,11 +95,11 @@ def calibrate(secs):
     signal.signal(signal.SIGINT, lambda *_: stop.append(1))
     frames, t0 = [], time.time()
     while not stop and time.time() - t0 < secs:
-        g = read(s)
-        if g is None:
+        got = read(s)
+        if got is None:
             time.sleep(0.005)
             continue
-        frames.append(g)
+        frames.append(got[0])
     s.stop_ranging()
     stack = np.array(frames)
     import warnings
@@ -121,6 +131,7 @@ def main():
 
     import rclpy
     from geometry_msgs.msg import TransformStamped
+    from rclpy.duration import Duration
     from rclpy.node import Node
     from sensor_msgs.msg import PointCloud2
     from sensor_msgs_py import point_cloud2
@@ -154,12 +165,14 @@ def main():
              f"가까움 기준 {np.nanmin(np.where(is_floor, margin, np.nan)) * 100:.1f}~{np.nanmax(np.where(is_floor, margin, np.nan)) * 100:.1f} cm")
 
     s = open_sensor()
-    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
+    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "age": 0.0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
 
     def tick():
-        g = read(s)
-        if g is None:
+        got = read(s)
+        if got is None:
             return
+        g, age = got
+        t_seen = node.get_clock().now() - Duration(seconds=age)       # 이 장이 찍힌 시각
         valid = ~np.isnan(g)
         h = TOF_Z + g * tan_a                                         # 바닥에서 높이 (칸 가운데 각도로)
         near_floor = is_floor & valid & (g < base - margin) & (g < MAX_RANGE)   # 바닥 칸: 기준보다 확 가까움
@@ -183,7 +196,7 @@ def main():
         else:
             ok = obs & ~np.isnan(prev) & (np.abs(g - np.nan_to_num(prev, nan=-9.0)) < CONFIRM_MM / 1000.0)
         state["prev"] = np.where(obs, g, np.nan)
-        hdr = Header(stamp=node.get_clock().now().to_msg(), frame_id="tof_link")
+        hdr = Header(stamp=t_seen.to_msg(), frame_id="tof_link")
         z_obs = np.maximum(g * tan_a, -TOF_Z + MIN_H + 0.01)            # 바닥 칸 장애물도 높이 ≥ 3 cm 로 (층 높이 필터 통과)
         pts = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), float(z_obs[r, c])) for r, c in zip(*np.nonzero(ok))]
         z_cliff = -TOF_Z + MIN_H + 0.01                                  # 바닥 위 3 cm (층 높이 필터 통과)
@@ -193,6 +206,7 @@ def main():
         pub_pts.publish(point_cloud2.create_cloud_xyz32(hdr, pts))
         pub_clr.publish(point_cloud2.create_cloud_xyz32(hdr, clr))
         state["n"] += 1
+        state["age"] += age
         state["obs"] += len(pts)
         state["cliff"] += len(cl)
         if cl and state.get("cliff_said", 0) < time.time() - 1.0:
@@ -211,9 +225,10 @@ def main():
         if time.time() - state["t"] >= 5.0:
             near = [p[0] for p in pts]
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
+                     + f" · 늦음 {state['age'] / max(state['n'], 1):.2f} s"
                      + (f" · 낭떠러지 점 평균 {state['cliff'] / max(state['n'], 1):.1f}개" if state["cliff"] else "")
                      + (f" · 가장 가까움 {min(near) * 100:.0f} cm" if near else ""))
-            state.update(n=0, obs=0, cliff=0, t=time.time())
+            state.update(n=0, obs=0, cliff=0, age=0.0, t=time.time())
 
     node.create_timer(0.01, tick)
     try:
