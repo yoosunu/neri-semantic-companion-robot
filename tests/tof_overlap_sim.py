@@ -46,7 +46,7 @@ def mixed(points):
 
 leg = mixed([(0.028 + 0.60, -0.17), (0.028 + 0.60, -0.19)])                       # 오른쪽 앞 60 cm 침대 다리
 rack = mixed([(0.028 + 0.70, y) for y in np.arange(-0.5, 0.5, 0.01)])             # 턱 너머 70 cm 에 신발장 (앞 전체)
-checks = [("침대 다리: 오른쪽 먼 칸만 모름", leg[5].sum() in (1, 2) and leg[5, 5:].any() and not leg[6:].any()),
+checks = [("침대 다리: 오른쪽 먼 칸과 옆 칸만 모름", leg[5].sum() in (2, 3, 4) and leg[5, 5:].any() and not leg[6:].any()),
           ("빈 현관: 전부 그대로 봄", not mixed([(3.0, 0.0)]).any()),
           ("신발장 70 cm: 먼 줄은 모름", bool(rack[5].all())),
           ("신발장 70 cm: 가까운 두 줄은 그대로 봄", not rack[6:].any())]

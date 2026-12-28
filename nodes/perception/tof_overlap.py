@@ -15,6 +15,7 @@ import numpy as np
 FRONT = 0.05                        # m, 라이다보다 이만큼 앞까지는 같은 벽. 대가: 벽에서 이보다 덜 튀어나온 낮은 것은 버림
 BEHIND = 0.15                       # m, 라이다보다 이만큼 뒤까지는 같은 벽 (번짐)
 HALF_CELL = math.radians(2.8)       # rad, ToF 한 칸의 반폭
+MIX_WIDTH = 3 * HALF_CELL           # rad, 물건은 옆 칸까지 번짐 (12-28 집: 침대 다리가 다리 칸 + 옆 칸에서 가짜 낭떠러지)
 
 
 def scan_polar(ranges, angle_min, angle_increment, laser_yaw=math.pi):
@@ -54,7 +55,8 @@ def mixed_cells(row_angles, col_angles, sensor_z, sensor_ahead, bearing, dist):
 
     한 칸에 바닥과 물건이 같이 들어오면 둘이 섞인 거리가 나옴 → 바닥이 꺼졌다고 말할 수 없음 = 모름.
     먼 줄은 바닥을 길게 훑어서 (41~82 cm) 잘 섞이고, 가까운 줄 (20~27, 27~41 cm) 은 거의 안 섞임
-    → 현관 너머에 신발장이 있어 먼 줄이 "모름" 이 돼도 가까운 줄이 턱을 잡음"""
+    → 현관 너머에 신발장이 있어 먼 줄이 "모름" 이 돼도 가까운 줄이 턱을 잡음
+    12-28 현관 실물: 가까운 두 줄이 잡음 (32 → 35~44, 24 → 28~30 cm, 한 장에 8~12 칸). 가까운 줄로 계산한 턱 깊이 ~2 cm"""
     ahead = dist * np.cos(bearing) - sensor_ahead
     left = dist * np.sin(bearing)
     direction = np.arctan2(left, ahead)
@@ -63,7 +65,9 @@ def mixed_cells(row_angles, col_angles, sensor_z, sensor_ahead, bearing, dist):
         if row_angle >= -HALF_CELL:
             continue                                    # 바닥을 안 보는 줄
         near_end, far_end = floor_stretch(row_angle, sensor_z)
+        if math.isinf(far_end):
+            continue                                    # 거의 수평 (4째 줄): 바닥 구간이 끝없음 → 바닥 칸으로 안 씀
         in_stretch = (ahead > near_end) & (ahead < far_end)
         for c, col_angle in enumerate(col_angles):
-            out[r, c] = bool(np.any(in_stretch & (np.abs(direction - col_angle) < HALF_CELL)))
+            out[r, c] = bool(np.any(in_stretch & (np.abs(direction - col_angle) < MIX_WIDTH)))
     return out
