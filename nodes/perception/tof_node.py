@@ -174,19 +174,21 @@ def main():
                              lambda m: scans.append((Time.from_msg(m.header.stamp).nanoseconds * 1e-9, m)), qos_profile_sensor_data,
                              callback_group=MutuallyExclusiveCallbackGroup())
 
-    def drop_known_walls(points, seen_at):
-        """라이다가 이미 아는 벽 점을 뺌 (tof_overlap.py). 가까운 때의 스캔이 없으면 안 뺌 (모르면 남김)"""
+    def lidar_at(seen_at):
+        """ToF 가 찍힌 때와 가장 가까운 스캔 → 라이다 중심 (방향, 거리). SCAN_NEAR 안에 없으면 None"""
         recent = list(scans)
-        if not points:
+        if recent:
+            t_scan, m = min(recent, key=lambda ts: abs(ts[0] - seen_at))
+            if abs(t_scan - seen_at) <= SCAN_NEAR:
+                return tof_overlap.scan_polar(m.ranges, m.angle_min, m.angle_increment)
+        state["no_scan"] += 1
+        return None
+
+    def drop_known_walls(points, lidar):
+        """라이다가 이미 아는 벽 점을 뺌 (tof_overlap.py). 스캔이 없으면 안 뺌 (모르면 남김)"""
+        if not points or lidar is None:
             return points
-        if not recent:
-            state["no_scan"] += 1
-            return points
-        t_scan, m = min(recent, key=lambda ts: abs(ts[0] - seen_at))
-        if abs(t_scan - seen_at) > SCAN_NEAR:
-            state["no_scan"] += 1
-            return points
-        bearing, dist = tof_overlap.scan_polar(m.ranges, m.angle_min, m.angle_increment)
+        bearing, dist = lidar
         return [p for p in points if not tof_overlap.is_known_wall(p[0] + TOF_AHEAD_OF_LASER, p[1], bearing, dist)]
 
     tfb = StaticTransformBroadcaster(node)
@@ -200,7 +202,7 @@ def main():
              f"가까움 기준 {np.nanmin(np.where(is_floor, margin, np.nan)) * 100:.1f}~{np.nanmax(np.where(is_floor, margin, np.nan)) * 100:.1f} cm")
 
     s = open_sensor()
-    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "age": 0.0, "wall": 0, "no_scan": 0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
+    state = {"prev": None, "n": 0, "obs": 0, "cliff": 0, "age": 0.0, "wall": 0, "no_scan": 0, "mixed": 0, "t": time.time(), "cliff_cnt": np.zeros((8, 8), int)}
 
     def tick():
         got = read(s)
@@ -218,9 +220,17 @@ def main():
         # 12-27 실측: 진짜 턱(현관)은 값이 "기준보다 멀게" 옴 ([5,6] 42→61, [5,7] 43→71 cm). "값 없음" 은 멀쩡한 복도에서도
         #   시야 끝 칸(6·7열 4·5줄)이 계속 내서 오탐 → 값 없음은 낭떠러지로 안 침
         far = is_floor & valid & (np.nan_to_num(g, nan=0.0) > base + margin)
+        lidar = lidar_at(t_seen.nanoseconds * 1e-9)
+        # 12-28: 침대 다리처럼 라이다가 본 물건이 같은 칸에 걸리면 바닥과 섞인 값 → 낭떠러지라고 안 함 (스캔이 없으면 예전처럼 엄격하게)
+        if far.any() and lidar is not None:
+            mixed = far & tof_overlap.mixed_cells(za[:, 0], zb[0], TOF_Z, TOF_AHEAD_OF_LASER, *lidar)
+            state["mixed"] += int(mixed.sum())
+        else:
+            mixed = np.zeros_like(far)
+        far_sure = far & ~mixed
         cc = state["cliff_cnt"]
-        cc[:] = np.where(far, cc + 1, 0)
-        cliff = far & (cc >= CLIFF_N)
+        cc[:] = np.where(far_sure, cc + 1, 0)
+        cliff = far_sure & (cc >= CLIFF_N)
         if cliff.sum() < CLIFF_MIN_CELLS:
             cliff = np.zeros_like(cliff)
         free_floor = is_floor & valid & ~near_floor & ~far               # 바닥 칸: 평소대로 바닥 (꺼진 칸은 안 비움, 값 없는 칸도 안 비움)
@@ -236,7 +246,7 @@ def main():
         z_obs = np.maximum(g * tan_a, -TOF_Z + MIN_H + 0.01)            # 바닥 칸 장애물도 높이 ≥ 3 cm 로 (층 높이 필터 통과)
         pts = [(float(g[r, c]), float(g[r, c] * tan_b[r, c]), float(z_obs[r, c])) for r, c in zip(*np.nonzero(ok))]
         n_before = len(pts)
-        pts = drop_known_walls(pts, t_seen.nanoseconds * 1e-9)
+        pts = drop_known_walls(pts, lidar)
         state["wall"] += n_before - len(pts)
         z_cliff = -TOF_Z + MIN_H + 0.01                                  # 바닥 위 3 cm (층 높이 필터 통과)
         cl = [(float(base[r, c]), float(base[r, c] * tan_b[r, c]), z_cliff) for r, c in zip(*np.nonzero(cliff))]
@@ -266,10 +276,11 @@ def main():
             log.info(f"{state['n'] / (time.time() - state['t']):.1f} Hz · 장애물 점 평균 {state['obs'] / max(state['n'], 1):.1f}개"
                      + f" · 벽이라 버림 {state['wall'] / max(state['n'], 1):.1f}개"
                      + (f" · 맞는 스캔 없음 {state['no_scan']}장" if state["no_scan"] else "")
+                     + (f" · 물건과 섞인 바닥 칸 {state['mixed'] / max(state['n'], 1):.1f}개" if state["mixed"] else "")
                      + f" · 늦음 {state['age'] / max(state['n'], 1):.2f} s"
                      + (f" · 낭떠러지 점 평균 {state['cliff'] / max(state['n'], 1):.1f}개" if state["cliff"] else "")
                      + (f" · 가장 가까움 {min(near) * 100:.0f} cm" if near else ""))
-            state.update(n=0, obs=0, cliff=0, age=0.0, wall=0, no_scan=0, t=time.time())
+            state.update(n=0, obs=0, cliff=0, age=0.0, wall=0, no_scan=0, mixed=0, t=time.time())
 
     node.create_timer(0.01, tick)
     executor = MultiThreadedExecutor(num_threads=2)

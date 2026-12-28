@@ -38,3 +38,32 @@ def is_known_wall(x, y, bearing, dist):
     same_wall = bool(np.any((gap > -FRONT) & (gap < BEHIND)))
     beyond_all = bool(np.all(gap > -FRONT))
     return same_wall or beyond_all
+
+
+def floor_stretch(row_angle, sensor_z):
+    """바닥을 보는 줄 하나가 훑는 바닥 구간 (가까운 끝, 먼 끝) m, 센서 앞면 기준. row_angle < 0 = 아래"""
+    steep = -row_angle + HALF_CELL
+    shallow = -row_angle - HALF_CELL
+    near_end = sensor_z / math.tan(steep)
+    far_end = sensor_z / math.tan(shallow) if shallow > math.radians(1.0) else math.inf
+    return near_end, far_end
+
+
+def mixed_cells(row_angles, col_angles, sensor_z, sensor_ahead, bearing, dist):
+    """바닥 칸 중 라이다가 본 물건이 같은 칸에 걸린 것 (줄 × 열 bool). 12-28: 집 오른쪽 앞 침대 다리 → 가짜 낭떠러지
+
+    한 칸에 바닥과 물건이 같이 들어오면 둘이 섞인 거리가 나옴 → 바닥이 꺼졌다고 말할 수 없음 = 모름.
+    먼 줄은 바닥을 길게 훑어서 (41~82 cm) 잘 섞이고, 가까운 줄 (20~27, 27~41 cm) 은 거의 안 섞임
+    → 현관 너머에 신발장이 있어 먼 줄이 "모름" 이 돼도 가까운 줄이 턱을 잡음"""
+    ahead = dist * np.cos(bearing) - sensor_ahead
+    left = dist * np.sin(bearing)
+    direction = np.arctan2(left, ahead)
+    out = np.zeros((len(row_angles), len(col_angles)), bool)
+    for r, row_angle in enumerate(row_angles):
+        if row_angle >= -HALF_CELL:
+            continue                                    # 바닥을 안 보는 줄
+        near_end, far_end = floor_stretch(row_angle, sensor_z)
+        in_stretch = (ahead > near_end) & (ahead < far_end)
+        for c, col_angle in enumerate(col_angles):
+            out[r, c] = bool(np.any(in_stretch & (np.abs(direction - col_angle) < HALF_CELL)))
+    return out

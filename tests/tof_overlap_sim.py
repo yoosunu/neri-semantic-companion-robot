@@ -31,5 +31,28 @@ for name, x, y, leg, want in CASES:
     bad += got != want
     print(f"{'통과' if got == want else '틀림'}  {name}: {'버림' if got else '남김'}")
 print("라이다 없는 방향:", "통과" if not ov.is_known_wall(-1.0, 0.0, *scan()) else "틀림")
+
+# 낭떠러지: 섞인 칸 가르기
+STEP = math.radians(45) / 8
+ROWS = np.array([(3.5 - i) * STEP for i in range(8)])
+COLS = np.array([(3.5 - j) * STEP for j in range(8)])
+
+
+def mixed(points):
+    """points = 라이다가 본 것 (라이다 중심 기준 x 앞, y 왼쪽)"""
+    p = np.array(points, float).reshape(-1, 2)
+    return ov.mixed_cells(ROWS, COLS, 0.081, 0.028, np.arctan2(p[:, 1], p[:, 0]), np.hypot(p[:, 0], p[:, 1]))
+
+
+leg = mixed([(0.028 + 0.60, -0.17), (0.028 + 0.60, -0.19)])                       # 오른쪽 앞 60 cm 침대 다리
+rack = mixed([(0.028 + 0.70, y) for y in np.arange(-0.5, 0.5, 0.01)])             # 턱 너머 70 cm 에 신발장 (앞 전체)
+checks = [("침대 다리: 오른쪽 먼 칸만 모름", leg[5].sum() in (1, 2) and leg[5, 5:].any() and not leg[6:].any()),
+          ("빈 현관: 전부 그대로 봄", not mixed([(3.0, 0.0)]).any()),
+          ("신발장 70 cm: 먼 줄은 모름", bool(rack[5].all())),
+          ("신발장 70 cm: 가까운 두 줄은 그대로 봄", not rack[6:].any())]
+for name, ok in checks:
+    bad += not ok
+    print(f"{'통과' if ok else '틀림'}  {name}")
+print("줄별 바닥 구간 cm:", [tuple(round(100 * v) for v in ov.floor_stretch(ROWS[r], 0.081)) for r in (7, 6, 5)])
 print("전체 통과" if not bad else f"틀림 {bad}")
 sys.exit(bool(bad))
