@@ -11,7 +11,7 @@
   받는 쪽: world_model, floor_hazard.
   12-20 저녁: SLAM 은 /scan_deskew (매 장, 휜 만큼 편 것 — nodes/navigation/deskew.py). /scan_still 을 SLAM 에 주면 돌 때
       map→odom 시각이 멈춰 위치가 얼고 10 s 넘게 돌면 no_pose (1220c·e·f).
-  안 받는 쪽 (그대로 /scan): lidar_odom (돌 때도 위치를 이어가야 함, 휜 스캔도 ~0.6° 로 맞춤), 충돌 감시·costmap (안전은 모든 스캔).
+  12-28: lidar_odom 도 /scan_deskew.  아직 /scan 그대로: costmap·step (바꿀 차례), 충돌 감시·mover 급정지 (예외, docs/design/sensor-rules.md).
   나중: 기울었을 때도 닫기 (IMU, design_collision_escape).
 
   [Pi] python3 -u nodes/navigation/scan_gate.py        (nav.launch.py 가 켬)

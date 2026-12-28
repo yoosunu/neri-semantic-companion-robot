@@ -59,6 +59,9 @@ def generate_launch_description():
         # 12-20: 저속 스키드 곡선에서 자이로가 90° 마다 ~5° 틀림 (정답 지도 대비) → 라이다로 odom.
         #   lidar = 브리지는 /wheel_odom 만 (TF 안 냄) + nodes/navigation/lidar_odom.py 가 /odom·TF. wheel = 예전 그대로
         DeclareLaunchArgument("odom_source", default_value="wheel", description="wheel | lidar (12-20 라이다 odom)"),
+        # 12-28 스캔 펴는 곳 (하나뿐): /scan → /scan_deskew (lidar_odom·SLAM), /scan_still (world_model·floor_hazard).
+        #   nav.launch 에서 옮김 — lidar_odom 도 편 스캔을 받으므로 라이다와 늘 같이 켜져야 함
+        ExecuteProcess(cmd=["python3", "-u", os.path.expanduser("~/semantic-companion-robot/nodes/navigation/scan_gate.py")], output="screen"),
         ExecuteProcess(cmd=["python3", "-u", os.path.expanduser("~/semantic-companion-robot/nodes/navigation/lidar_odom.py")],
                        output="screen",
                        condition=IfCondition(PythonExpression(["'", LaunchConfiguration("odom_source"), "' == 'lidar'"]))),

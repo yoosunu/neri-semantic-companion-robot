@@ -129,9 +129,6 @@ def generate_launch_description():
                               "drive_mode": LaunchConfiguration("drive_mode"),
                               "odom_source": LaunchConfiguration("odom_source")}.items()),
 
-        # 12-20 돌 때 찍힌 (휜) 스캔은 버리는 문: /scan → /scan_still (SLAM·world_model·floor_hazard 가 받음)
-        ExecuteProcess(cmd=["python3", "-u", os.path.join(REPO, "nodes", "navigation", "scan_gate.py")], output="screen"),
-
         # 브리지가 자이로 영점(3 s)을 잰 뒤 odom 을 내기 시작 → SLAM·Nav2 는 5 s 뒤에
         TimerAction(period=5.0, actions=[
             IncludeLaunchDescription(

@@ -16,7 +16,7 @@
   12-20 밤 실물: ICP 와 TF 를 한 줄(스레드)에서 하니 ICP 가 늦으면 (평균 20~58 ms, 한 번 413 ms) 그동안 TF 가 끊김 →
       SLAM·costmap·Nav2·mover 가 "그 시각 위치 없음" (extrapolation) → 길 없음·회전 과다·no_pose 로 탐색 멈춤.
       → ICP 는 작업 스레드 (가장 최근 스캔만, 바쁘면 건너뜀), TF 는 바퀴 odom 이 올 때마다 마지막 결과로 바로 냄.
-  안 하는 것 (나중): 스캔 휨 펴기 (mover 제자리 회전 28 °/s 면 스캔 한 장 동안 2.8°), 기울었을 때 멈추기.
+  스캔 휨 펴기: 12-28 부터 /scan_deskew 를 받음 (scan_gate.py 가 폄).  안 하는 것 (나중): 기울었을 때 멈추기.
   켜기: robot.launch.py odom_source:=lidar (브리지 odom_topic=wheel_odom, publish_tf=false + 이 노드)
   계산 부분: lidar_odom_core.py (시험: tests/lidar_odom_sim.py)
 """
@@ -57,14 +57,17 @@ class LidarOdomNode(Node):
         self.pub = self.create_publisher(Odometry, "odom", 10)
         self.tfb = TransformBroadcaster(self)
         self.create_subscription(Odometry, "wheel_odom", self.on_wheel, 20)
-        self.create_subscription(LaserScan, "scan", self.on_scan, qos_profile_sensor_data)
+        # 12-28 규칙 1 (docs/design/sensor-rules.md): 편 스캔을 받음. 안 편 /scan 은 회전 한 번에 방향이 중간 0.38°, 최대 2.6° 틀림
+        #   (12-20 녹화 회전 23 번, 합 979° 재계산: 오차 합 7.4° → 편 스캔 0.2°). 펴는 곳은 scan_gate 하나 (robot.launch 가 같이 켬)
+        self.create_subscription(LaserScan, "scan_deskew", self.on_scan, qos_profile_sensor_data)
         self.t_icp, self.n_old_scan, self.n_skip = [], 0, 0
         self.job = None                              # (몸 좌표 점, 바퀴 자세) — 작업 스레드가 가져갈 가장 최근 스캔
         self.job_cv = threading.Condition()
         threading.Thread(target=self.worker, daemon=True).start()
         self.wheel_last = None
+        self.n_reported = 0                          # 지난 보고 때까지 처리한 스캔 수
         self.create_timer(10.0, self.report)
-        self.get_logger().info("[lodom] 시작: /wheel_odom + /scan → /odom, TF odom→base_footprint")
+        self.get_logger().info("[lodom] 시작: /wheel_odom + /scan_deskew → /odom, TF odom→base_footprint")
 
     def on_wheel(self, m):
         t = Time.from_msg(m.header.stamp).nanoseconds * 1e-9
@@ -131,8 +134,11 @@ class LidarOdomNode(Node):
     def report(self):
         lo = self.lo
         if lo.n == 0:
-            self.get_logger().info(f"[lodom] 스캔 아직 없음 (바퀴 기록 {len(self.hist)}개, 너무 옛 스캔 {self.n_old_scan})")
+            self.get_logger().warn(f"[lodom] /scan_deskew 아직 없음 (바퀴 기록 {len(self.hist)}개, 너무 옛 스캔 {self.n_old_scan})")
             return
+        if lo.n == self.n_reported:                  # 12-28: 편 스캔이 끊기면 조용히 바퀴로만 감 → 크게 알림
+            self.get_logger().error("[lodom] 10 s 동안 /scan_deskew 가 안 옴 → 바퀴 odom 으로만 가는 중. scan_gate 가 살아 있나 확인")
+        self.n_reported = lo.n
         t = list(self.t_icp)
         ms = 1000 * sum(t) / max(1, len(t))
         mx = 1000 * max(t) if t else 0.0
