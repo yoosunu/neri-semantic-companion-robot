@@ -11,8 +11,13 @@ slam_toolbox:
     #   그런데 실제 탐색 (23:31): 0.02 m 는 집 주머니(침대·벽 나란한 좁은 통로)에서 직진 1 m 에 13 cm 미끄러짐 → 40 s 에 36 cm, 16°.
     #   통로에선 스캔을 앞뒤로 밀어도 비슷하게 겹침 → 자주 맞출수록 잘못이 쌓임. 직진은 odom 이 1 cm 로 정확 (shuttle).
     #   → 거리는 예전 15 cm (odom 믿음), 회전만 2° 마다 (자이로 3 % 눈금 오차를 SLAM 이 잡음). 둘 중 하나 넘으면 맞춤
-    minimum_travel_distance: 0.15
-    minimum_travel_heading: 0.035        # 2°
+    # 12-29: 0.15 → 0.5 (원래 기본값). 0.15 는 바퀴·자이로 odom 이 틀리던 때 SLAM 이 자주 고치라고 줄인 값. 라이다 odom 은 이미 곧음
+    #   → 자주 붙일수록 이음매마다 작은 각도 오차만 쌓임. new_1228b 녹화를 SLAM 만 바꿔 다시 그림:
+    #     복도 휨 7.6° → 1.3° (구조 전 7.5 분), 벽 두께 1.84 → 1.18 칸 (29 분), 붙는 간격 실제 0.21 → 0.56 m. 실물 확인 전
+    #   바퀴 odom (ODOM=wheel) 으로 돌아가면 0.15 로 되돌릴 것. 손으로 들어 옮기면 고치는 데 더 오래 걸림
+    minimum_travel_distance: 0.5
+    minimum_travel_heading: 0.035        # 2°. 12-29: slam_toolbox 는 거리만 먼저 봄 → 제자리 회전으로는 안 붙음. 0.5 (기본) 로 두면
+                                         #   두 거리 검사가 어긋나 ~1.1 m 마다 붙음 → 그대로 둠
     minimum_time_interval: 0.1           # 기본 0.5 s → 회전 중엔 라이다 한 장마다 (10 Hz)
     scan_topic: /scan_deskew             # 12-20 저녁: /scan_still 대신 매 장 펴서 (scan_gate.py + deskew.py). SLAM 은 받은 스캔 시각으로 map→odom 을 찍음 → 돌 때 스캔을 안 주면
                                          #   map 위치가 회전 내내 얼고 (회전이 안 멈춤), 10 s 넘게 돌면 TF 기억(10 s)을 넘어 no_pose (1220c·e·f)
