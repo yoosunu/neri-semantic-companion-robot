@@ -6,7 +6,7 @@
 NAME=${1:-manual}
 D=~/scr_logs/$(date +%F); mkdir -p "$D"
 OUT="$D/bag_${NAME}_$(date +%H%M)"
-tmux new -d -s bag "bash -ic 'source ~/scr_ws/install/setup.bash; ros2 bag record -o $OUT /tof/raw /tof/points /tof/clear /tf /tf_static /scan /scan_deskew /wheel_odom /odom /imu /map /global_costmap/costmap /local_costmap/costmap; exec bash'"
+tmux new -d -s bag "bash -ic 'source ~/scr_ws/install/setup.bash; ros2 bag record -o $OUT /tof/raw /tof/points /tof/clear /height_map/cloud /tf /tf_static /scan /scan_deskew /wheel_odom /odom /imu /map /global_costmap/costmap /local_costmap/costmap; exec bash'"
 sleep 3
 echo "녹화 시작 → $OUT"
 tmux capture-pane -pt bag | grep -v '^$' | tail -3

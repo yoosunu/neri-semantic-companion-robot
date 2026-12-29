@@ -2,7 +2,7 @@
 # [Pi] 탐색 한 판 전부 한 번에 (12-15 Jasper: "매번 다 켜는 것 짜증"). 로봇을 집 주머니에 (앞이 바깥) 놓고 실행.
 #   nav(브리지·라이다·SLAM·Nav2) → 위스커 끔 → ToF → 비전(카메라·고개·사령관·바닥·힐끗·이름표·물체·위험물) → 기다림 → explore
 #   bash ~/semantic-companion-robot/run/explore_all.sh [지도이름=room]        끄기: bash ~/semantic-companion-robot/run/stop_all.sh
-#   환경 변수: ODOM=lidar (12-20 라이다 odom, 자이로 배우기 안 켬) · VISION=0 (비전 안 켬) · WHISKER=1 (위스커 켜 둠) · WAIT=20 (비전 켜고 출발까지 초) · EXPLORE=0 (켜기만, 출발 안 함) · HB=10 (심박 초) · BAG=1 (녹화)
+#   환경 변수: ODOM=lidar (12-20 라이다 odom, 자이로 배우기 안 켬) · VISION=0 (비전 안 켬) · WHISKER=1 (위스커 켜 둠) · WAIT=20 (비전 켜고 출발까지 초) · EXPLORE=0 (켜기만, 출발 안 함) · HB=10 (심박 초) · BAG=1 (녹화) · HEIGHTS=0 (높이 지도 안 켬)
 #   진행: tmux capture-pane -pt explore | grep -v '^$' | tail -5     기록: logs/lab/explore/last.log, ~/scr_logs/<날짜>/
 R=~/semantic-companion-robot
 NAME=${1:-room}
@@ -36,6 +36,8 @@ fi
 
 tmux new -d -s tof "bash -ic 'source ~/scr_ws/install/setup.bash && cd $R && ~/tof-venv/bin/python -u nodes/perception/tof_node.py; exec bash'"
 say "ToF 켬"
+# 12-29 ToF 높이 지도: 본 것을 높이까지 기억 → 전역 비용지도 height_layer, RViz /height_map/cloud. HEIGHTS=0 이면 안 켬
+[ "${HEIGHTS:-1}" = "1" ] && tmux new -d -s heights "bash -ic 'source ~/scr_ws/install/setup.bash; python3 -u $R/nodes/perception/height_map.py 2>&1 | tee -ia $LOGD/height_$STAMP.log; exec bash'"
 
 if [ "${VISION:-1}" = "1" ]; then
   tmux new -d -s cam "bash $R/run/cam_run.sh 640 480 10; exec bash"; sleep 5

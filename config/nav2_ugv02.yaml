@@ -171,7 +171,7 @@ local_costmap:
 global_costmap:
   global_costmap:
     ros__parameters:
-      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "tof_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게. 12-17 ToF 는 라이다와 같게 부풀리기 앞
+      plugins: ["static_layer", "obstacle_layer", "voxel_layer", "tof_layer", "height_layer", "inflation_layer", "whisker_layer", "semantic_layer", "whisker_inflation"]   # 11-11 위스커는 부풀리기 뒤 + 얇게. 12-17 ToF 는 라이다와 같게 부풀리기 앞
       whisker_layer:                     # 11-06 Whisker 2층: 부딪힘·끄덕임 자리 (nodes/navigation/whisker.py) — LiDAR 가 못 보는 것
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -215,6 +215,32 @@ global_costmap:
           obstacle_min_range: 0.0
           min_obstacle_height: 0.0
           max_obstacle_height: 2.0
+          expected_update_rate: 0.0
+      height_layer:                      # 12-29 ToF 가 본 것을 높이까지 기억 (nodes/perception/height_map.py) — 전역에만. 바로 앞은 tof_layer 그대로
+        plugin: "nav2_costmap_2d::ObstacleLayer"   #   마지막 구름(기억 전부)을 매번 다시 찍음 → 지도가 커져 층이 비워져도 되살아남
+        enabled: true
+        footprint_clearing_enabled: false
+        observation_sources: heights heights_clear
+        heights:
+          topic: /height_map/cloud
+          data_type: "PointCloud2"
+          marking: true
+          clearing: false
+          obstacle_max_range: 100.0        # 거리 기준점이 로봇이 아니라 지도 원점(집) → 넉넉히 (좁히면 집에서 먼 것이 안 찍힘)
+          obstacle_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 0.6
+          expected_update_rate: 0.0
+        heights_clear:                     # "없어졌다" 고 정한 칸만
+          topic: /height_map/clear
+          data_type: "PointCloud2"
+          sensor_frame: tof_link
+          marking: false
+          clearing: true
+          raytrace_max_range: 1.5
+          raytrace_min_range: 0.0
+          min_obstacle_height: 0.0
+          max_obstacle_height: 0.6
           expected_update_rate: 0.0
       tof_layer:                         # 12-15 ToF (nodes/perception/tof_node.py) — 라이다(17.5 cm) 아래 낮은 것. 라이다가 못 지우게 따로 층
         plugin: "nav2_costmap_2d::ObstacleLayer"   #   (같은 층이면 라이다 빔이 낮은 장애물 위를 지나가며 지움). 지우기 = ToF 바닥 칸 (/tof/clear)
