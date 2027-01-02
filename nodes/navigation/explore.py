@@ -38,11 +38,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nbv  # noqa: E402
 from mover import Mover, Pose2D, Stop, wrap  # noqa: E402
 from wiggle import circle_clear  # noqa: E402
-from step import (APPROACH_MIN, APPROACH_STOP, MOVE_STOP, STEP_MIN_DIST, TURN_STOP,  # noqa: E402
+from step import (APPROACH_MIN, APPROACH_STOP, BROKEN, MOVE_STOP, STEP_MIN_DIST, TURN_STOP,  # noqa: E402
                   Stepper, TeeLogger, grid_of, log_paths, step_params)
 
-UNDOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0, tilt=False)  # 12-20 밤 tilt 끔 (발닦개). 나오기: 턱에서 10 s 못 가면 멈춤
-DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0, tilt=False, icp=False)  # 12-20 밤 tilt 끔. icp 끔: 집 통로는 양옆 벽이 나란해 ICP 가 앞뒤를 못 잼 (1220i 7~8 cm 어긋남) → "마저" 가 집을 지나 더 밀었음. 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
+UNDOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=10.0, tilt=False, escape=False)  # 12-20 밤 tilt 끔 (발닦개). 나오기: 턱에서 10 s 못 가면 멈춤
+DOCK_STOP = Stop(tol=0.03, timeout=60.0, no_progress=6.0, front=0.0, tilt=False, icp=False, escape=False)  # 12-20 밤 tilt 끔. icp 끔: 집 통로는 양옆 벽이 나란해 ICP 가 앞뒤를 못 잼 (1220i 7~8 cm 어긋남) → "마저" 가 집을 지나 더 밀었음. 들어가기 후진: 부딪히면 6 s 안에 멈춤, 뒤는 안 봄
 START_TOL, START_YAW_TOL = 0.10, math.radians(10)                       # 처음 자리가 집 (0,0,0) 인지
 OPEN_COST = 30                                                           # 전역 비용지도 (0~100) 이 미만 = 트인 칸 (대기 자리)
 DOCK_TURN_AT = 1.0                                                       # m, 대기 자리 찾기 시작점 (나오기·들어가기 좋은 자리는 이보다 바깥)
@@ -232,8 +232,21 @@ class Explore:
         self.say(f"⑤ 들어가기: 대기 자리 ({self.wait.x:.2f}, 0) 비용 {c} → Nav2")
         self.st.leave(lambda: self.st.drive_to(Pose2D(self.wait.x, 0.0, None), MOVE_STOP, self.on_near))   # 12-15 비싼 곳이면 먼저 빼기, 12-16 가깝거나 뒤면 우리가
 
+    def again(self, res):
+        """12-29: 집에 가다 걸려서 탈출했으면 (자리가 바뀜) 처음부터 다시 집으로. 다섯 번까지. True = 다시 가는 중"""
+        if res.ok or res.reason not in ("stuck", "tilt"):
+            return False
+        self.home_tries = getattr(self, "home_tries", 0) + 1
+        if self.home_tries > 5:
+            return False
+        self.say(f"집에 가다 걸림 → 빠져나왔으니 다시 집으로 ({self.home_tries}/5)")
+        self.dock()
+        return True
+
     def on_near(self, res):
         self.say(f"대기 자리 근처 {res}")
+        if self.again(res):
+            return
         if not res.ok:
             return self.stop("대기 자리로 못 감")
         p = self.mv.pose()
@@ -241,11 +254,13 @@ class Explore:
             return self.at_wait()
         line = math.atan2(self.wait.y - p.y, self.wait.x - p.x)             # 앞으로만 다가감
         self.mv.go(Pose2D(p.x, p.y, line), "turn", stop=TURN_STOP,
-                   done=lambda r: self.mv.go(Pose2D(self.wait.x, self.wait.y, line), "straight",
-                                             stop=APPROACH_STOP, done=self.on_at_wait))
+                   done=lambda r: self.on_at_wait(r) if r.reason in BROKEN else
+                   self.mv.go(Pose2D(self.wait.x, self.wait.y, line), "straight", stop=APPROACH_STOP, done=self.on_at_wait))
 
     def on_at_wait(self, res):
         self.say(f"대기 자리 {res}")
+        if self.again(res):
+            return
         if not res.ok:
             return self.stop("대기 자리에 못 맞춤")
         self.at_wait()
@@ -285,6 +300,8 @@ class Explore:
 
     def on_face_home(self, res):
         self.say(f"집 쪽 보기 {res}")
+        if self.again(res):
+            return
         if not res.ok:
             return self.stop("집 쪽으로 못 돎")
         self.say(f"⑥ 집 쪽으로 앞 직진 → ({self.turn_at.x:.2f}, 0)")
@@ -292,6 +309,8 @@ class Explore:
 
     def on_at_turn(self, res):
         self.say(f"회전 자리 {res}")
+        if self.again(res):
+            return
         if not res.ok:
             return self.stop(f"회전 자리까지 못 감 ({res.reason})")
         self.face_out()
@@ -301,6 +320,8 @@ class Explore:
 
     def on_faced(self, res):
         self.say(f"0° 보기 {res}")
+        if self.again(res):
+            return
         if not res.ok:
             # 12-20 저녁 (1220h): 집 앞 회전이 끌려서 시간 초과 → 판이 집 45 cm 앞에서 멈춤. 한 번 더 돌고,
             #   그래도 안 되면 후진 직진에 맡김 (직진이 집 축을 따라 방향을 되돌림). 거기서 막히면 그때 "못 들어감"

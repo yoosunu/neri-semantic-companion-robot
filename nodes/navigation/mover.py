@@ -23,6 +23,7 @@
     rejected     Nav2 가 목표를 안 받음
     busy         이미 다른 이동 중
     canceled     누가 cancel() 함
+    stuck        걸려서 (명령했는데 라이다로 보면 안 움직임) 탈출 모듈이 빼냄 → 자리가 바뀌었으니 부른 쪽이 다시 고름 (12-29 escape.py)
     error        우리 코드에서 예외 (버그) → 바퀴 세우고 어디서 터졌는지 로그 (@safe)
 
 왜 겉은 함수, 속은 콜백인가: ROS 노드 안에서 "도착할 때까지 기다리기"를 하면 노드 전체(구독·타이머)가 멈춘다.
@@ -42,7 +43,7 @@ import struct
 import sys
 import traceback
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -50,6 +51,7 @@ import rclpy
 import yaml
 from geometry_msgs.msg import PoseStamped, TwistStamped
 from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import Odometry
 try:
     from nav2_msgs.msg import CollisionMonitorState
 except ImportError:                      # 시험대 (Nav2 없음)
@@ -61,11 +63,12 @@ from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
 from rclpy.utilities import remove_ros_args
 from sensor_msgs.msg import Imu, LaserScan, PointCloud2, PointField
-from std_msgs.msg import String
+from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import Buffer, TransformListener
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "system"))
+import escape  # noqa: E402  (12-29 걸림 알아채기·빠져나오기)
 import icp  # noqa: E402
 from mounts import TOF_X  # noqa: E402  (12-28 센서 자리는 한 곳에만)
 
@@ -118,6 +121,11 @@ REPLAN_JUMP = 0.20                    # m, nav2: 남은 길이 이만큼 넘게 
 MISALIGN_MAX = math.radians(15)       # straight: 목표 방향과 지금 방향이 이만큼 넘게 다르면 거절 (misaligned) → 부르는 쪽이 넓은 곳에서 turn
                                       #   (12-08 Jasper: 초정밀. 가짜 로봇에서 15° 출발 → 도착 옆 0.5 cm, 몸 모서리 최대 2.7 cm)
 
+# 12-29 탈출 (Jasper): 걸리면 어떤 이동이든 여기서 스스로 빠져나온 뒤 끝냄. 집 나오기·들어가기만 뺌 (Stop.escape = False)
+ESC_FRONT, ESC_BACK = 0.20, 0.17      # m, 밀고 빼기 전·중에 몸 중심에서 이 안에 라이다 점이 있으면 안 감 (몸 앞뒤 0.13~0.14)
+ESC_LOOK = 0.15                       # m, 밀기 시작 전에 비용지도로 미리 보는 거리
+ESC_RESUME = 3                        # nav2: 앞으로 넘어갔으면 같은 목표를 이어서 감, 한 목표에 이 횟수까지
+
 PLACES = Path(__file__).resolve().parents[2] / "config" / "places.yaml"
 
 
@@ -132,6 +140,7 @@ class Stop:
     tof: bool = True             # straight(앞으로)·turn 중 ToF 가 몸 지나갈 자리에 점을 보면 blocked_tof (12-17)
     icp: bool = True             # straight·turn 끝에 ICP 로 실제 움직임을 재고 남은 만큼 마저 (12-17)
     tilt: bool = True            # 12-20 밤: 올라타면 (기울기 ≥ SLOPE_DEG) 멈추고 tilt. 집 나오기·들어가기 (발닦개) 는 끔
+    escape: bool = True          # 12-29: 걸리면 탈출 (escape.py). 집 나오기·들어가기는 끔 (집 통로에서 밀고 비틀면 안 됨)
 
 
 @dataclass
@@ -186,6 +195,7 @@ class Job:
     handle: object = None        # nav2: Nav2 목표 손잡이 (받아지면 채움, 취소할 때 씀)
     cancel: str = None           # 취소 이유 (cancel() 이 채움)
     cancel_t: float = 0.0        # 취소 보낸 시각
+    escapes: int = 0             # 12-29: 이 이동에서 탈출한 횟수
     replans: int = 0             # 12-20 nav2: TofStop 때문에 목표를 다시 보낸 횟수
     # 12-17 ICP 검사 (straight / turn)
     before: object = None        # "전" 장면 (몸 좌표 점). None 이고 icp 면 pre 단계에서 모음
@@ -245,6 +255,7 @@ def safe(fn):
             self.node.get_logger().error(f"[go] {fn.__name__} 에서 예외 → 바퀴 세움\n{traceback.format_exc()}")
             try:
                 self.drive(0.0, 0.0)
+                self.esc.abort()
                 j = self.job
                 if j is not None:
                     if j.how == "nav2" and j.handle:
@@ -261,6 +272,7 @@ class Mover:
     def __init__(self, node, places=None):
         self.node = node
         self.places = places or {}
+        self.halted = False                  # 사람이 멈췄나. 다시 움직이게 하려면 False 로
         self.job = None                      # 지금 이동: Job (위 @dataclass). 없으면 None
         self.scan = None
         self.ahead_pt = (math.nan, math.nan)
@@ -289,6 +301,18 @@ class Mover:
             pass
         self.tof_pts, self.tof_t = [], -1e9                 # ToF 장애물 점 (몸 기준 x, y), 받은 시각
         node.create_subscription(PointCloud2, "tof/points", self.on_tof, 5)
+        # 12-29 탈출
+        self.watch, self.esc = escape.StuckWatch(), escape.Escape(EscapeEnv(self))
+        self.cmd_now = (0.0, 0.0, -1e9)                     # 바퀴로 가는 명령 (Nav2 것도 우리 것도) v, w, 받은 시각
+        self.motor = (None, -1e9)                           # 양쪽 PWM 중 큰 것, 시각
+        self.wheel_far, self.wheel_xy, self.wheel_t = 0.0, None, -1e9   # 바퀴가 말하는 이동 거리 (쌓음)
+        self.tilt_now = (None, -1e9)                        # 출발 전보다 기운 각 °, 시각 (자이로가 조용할 때만 갱신)
+        self.path_ok = None                                 # step 이 채움: (sign, m) → 비용지도로 막혔으면 이유 글
+        self.stuck_at, self.stuck_sign, self.after_esc = None, 1.0, None
+        self.esc_pub = node.create_publisher(Float32MultiArray, "escape/drive", 10)
+        node.create_subscription(TwistStamped, "cmd_vel", self.on_cmd, 20)
+        node.create_subscription(Float32MultiArray, "motor_out", self.on_motor, 20)
+        node.create_subscription(Odometry, "wheel_odom", self.on_wheel, 20)
         node.create_timer(0.1, self.tick)
 
     # ------------------------------------------------------------------ 바깥에서 쓰는 것
@@ -309,8 +333,13 @@ class Mover:
 
     # the main function for moving the robot to a target location
     def go(self, to, how="nav2", stop=None, done=None):
-        stop = stop or Stop() # specific stop conditions or default Stop()
+        # 27-01-02 (리뷰): 늘 복사본을 씀. 예전엔 스캔이 한 번 늦으면 j.stop.icp = False 가 NEAR_STOP 같은 공용 설정까지 바꿔서, 그 뒤 모든 이동이 ICP 확인 없이 감
+        stop = replace(stop) if stop else Stop() # specific stop conditions or default Stop()
         target = self.resolve(to) # target location with to, to: string or tuple
+
+        # 27-01-02 (리뷰): 사람이 멈춤 (cancel("canceled")) → 이어서 부르는 이동도 전부 거절. 예전엔 "돌기 취소 → 그다음 직진" 이 시작됨
+        if self.halted:
+            return self.report(done, Result(False, "canceled", target, how))
 
         # exception: if already moving, return busy result
         if self.job:
@@ -383,16 +412,25 @@ class Mover:
 
     # when canceling the current movement, either by user or by watchdog
     def cancel(self, reason="canceled"):
+        if reason == "canceled":
+            self.halted = True
         j = self.job
 
         # exception: if no job, return
         if not j:
             return
 
-        # when job is nav2 and has a handle, cancel the goal and save reason and time
-        if j.how == "nav2" and j.handle: # handle mean, nav2 goal is accepted or not
+        if self.esc.active:                                 # 12-29: 탈출 중에 그만 (Ctrl+C 등) → 바퀴부터 0
+            self.esc.abort()
+            return self.finish_now(reason, -1.0)
+
+        # when job is nav2, save reason and time, and cancel the goal
+        #   27-01-02 (리뷰): 아직 수락 전이면 (handle 없음) 바로 끝내지 않고 기다림 → 수락되는 순간 on_nav_accepted 가 취소.
+        #   예전엔 여기서 끝내 버려서, 늦게 수락된 목표를 아무도 취소하지 않고 Nav2 혼자 운전
+        if j.how == "nav2":
             j.cancel, j.cancel_t = reason, self.clock()
-            j.handle.cancel_goal_async()                # 답(on_nav_result)이 오면 끝냄
+            if j.handle: # handle mean, nav2 goal is accepted or not
+                j.handle.cancel_goal_async()            # 답(on_nav_result)이 오면 끝냄
         else:
             self.finish(reason, -1.0)
 
@@ -428,9 +466,12 @@ class Mover:
             self.gbias = [0.9 * b + 0.1 * (b + d) for b, d in zip(self.gbias, (gx, gy))]
             self.gtilt = [0.0, 0.0]
             return
-        if self.grav_ref is None or not j.stop.tilt or j.cancel or j.verify_since is not None:
+        if self.grav_ref is None:
             return
         tilt = math.degrees(math.acos(float(np.clip(np.dot(v, self.grav_ref), -1.0, 1.0))))
+        self.tilt_now = (tilt, self.clock())                     # 12-29: 탈출이 봄 (문턱인지, 다 내려왔는지)
+        if not j.stop.tilt or j.cancel or j.verify_since is not None or self.esc.active:
+            return
         lift = math.hypot(*self.gtilt)
         if tilt < SLOPE_DEG / 2:
             self.gtilt = [0.0, 0.0]                              # 자세가 바닥으로 돌아옴 → 흔들림 동안 쌓인 건 다 되돌아온 것 (자이로 잡음 안 쌓이게)
@@ -451,8 +492,8 @@ class Mover:
         else:
             self.finish_now("tilt", -1.0)
 
-    def mark_bump(self, sign):
-        p = self.pose()
+    def mark_bump(self, sign, p=None):
+        p = p or self.pose()
         if p is None:
             return
         c, s = math.cos(p.yaw), math.sin(p.yaw)
@@ -530,6 +571,72 @@ class Mover:
             done(result)
         return False
 
+    # ------------------------------------------------------------------ 12-29 탈출 (escape.py 에 몸을 빌려줌)
+    def on_cmd(self, m):
+        self.cmd_now = (m.twist.linear.x, m.twist.angular.z, self.clock())
+
+    def on_motor(self, m):
+        if len(m.data) >= 2:
+            self.motor = (max(abs(m.data[0]), abs(m.data[1])), self.clock())
+
+    def on_wheel(self, m):
+        p = m.pose.pose.position
+        if self.wheel_xy is not None:
+            d = math.hypot(p.x - self.wheel_xy[0], p.y - self.wheel_xy[1])
+            if d < 0.2:                                          # 브리지가 다시 켜지면 0 으로 튐 → 안 셈
+                self.wheel_far += d
+        self.wheel_xy, self.wheel_t = (p.x, p.y), self.clock()
+
+    def watch_stuck(self, j):
+        """명령한 만큼 라이다로 안 움직이면 True (이미 처리 시작함)"""
+        if not j.stop.escape or j.cancel or j.verify_since is not None or j.pre_since is not None:
+            self.watch.reset()
+            return False
+        now = self.clock()
+        v, w, t = self.cmd_now
+        if now - t > escape.CMD_FRESH:
+            v = w = 0.0
+        why = self.watch.feed(now, v, w, self.odom_pose())
+        if why is None:
+            return False
+        self.watch.reset()
+        self.stuck_sign = -1.0 if v < -0.01 else 1.0
+        self.say(f"걸림: {why} ({j.how}) → 탈출")
+        if j.how == "nav2":
+            self.cancel("stuck")                                 # Nav2 가 바퀴를 놓은 뒤 (on_nav_result) 시작
+        else:
+            self.drive(0.0, 0.0)
+            self.finish_now("stuck", -1.0)
+        return True
+
+    def start_escape(self, reason, left):
+        """finish_now 가 부름: 끝내기 전에 먼저 빠져나옴. 이동(job)은 살아 있음 = 그동안 busy"""
+        self.stuck_at = self.pose()
+        self.after_esc = (reason, left)
+        self.watch.reset()
+        self.job.escapes += 1
+        self.job.verify_since = self.job.pre_since = None
+        self.drive(0.0, 0.0)
+        self.esc.start(self.clock(), back_first=reason == "tilt")
+
+    def tick_escape(self, j):
+        out = self.esc.tick(self.clock())
+        if out is None:
+            return
+        reason, left = self.after_esc
+        took = self.clock() - self.esc.t0
+        if out == "back" and reason != "tilt" and self.stuck_at is not None:
+            self.mark_bump(self.stuck_sign, self.stuck_at)       # 못 넘고 되돌아 나온 자리 = 못 감 (tilt 는 이미 표시함)
+        self.say(f"탈출 성공 ({'넘어감' if out == 'fwd' else '되돌아 나옴'}) {took:.1f} s")
+        if out == "fwd" and j.how == "nav2" and j.escapes <= ESC_RESUME:
+            pose = self.pose()
+            if pose is not None:                                 # 넘었으면 가던 길을 이어서 감. 표시 안 함 (지나갈 수 있는 자리)
+                self.say(f"가던 목표로 계속 ({j.escapes}/{ESC_RESUME})")
+                j.cancel, j.handle, j.best, j.best_t, j.replans = None, None, None, self.clock(), 0
+                self.cm_stop_since = None
+                return self.start_nav2(pose)
+        self.finish_now(reason, left, escaped=True)
+
     # finish the current job and report the result
     def finish(self, reason, left):
         j = self.job
@@ -540,7 +647,9 @@ class Mover:
             return False
         return self.finish_now(reason, left)
 
-    def finish_now(self, reason, left):
+    def finish_now(self, reason, left, escaped=False):
+        if reason in ("stuck", "tilt") and self.job is not None and self.job.stop.escape and not escaped:
+            return self.start_escape(reason, left)               # 12-29: 걸린 채로 끝내지 않음
         j, self.job = self.job, None # j = the current job, self.job = None (finish and initialize)
 
         # if straight or turning, send velocity zero to stop
@@ -666,13 +775,15 @@ class Mover:
     def on_nav_accepted(self, fut, j):
         h = fut.result()
 
-        # exception: if the job is not the current job, return
+        # exception: if the job is not the current job → nobody owns this goal any more, cancel it
         if self.job is not j:
+            if h.accepted:
+                h.cancel_goal_async()
             return
         
         # exception: if the goal is not accepted by nav2, return rejected result
         if not h.accepted:
-            return self.finish("rejected", -1.0)
+            return self.finish(j.cancel or "rejected", -1.0)
 
         j.handle = h # handler
 
@@ -747,6 +858,12 @@ class Mover:
 
         # exception
         if not j: 
+            return
+
+        # 12-29: 탈출 중이면 그것만. 아니면 걸렸는지부터
+        if self.esc.active:
+            return self.tick_escape(j)
+        if self.watch_stuck(j):
             return
 
         # 12-17 ICP: 움직이기 전 "전" 장면 모으기 / 멈춘 뒤 "후" 장면으로 재기
@@ -942,6 +1059,54 @@ class Mover:
         speed = clamp(K_TURN * abs(err), TURN_W_MIN, TURN_W_MAX)   # 많이 남으면 빠르게, 거의 다 오면 느리게
         direction = 1.0 if err > 0 else -1.0                        # + = 왼쪽(반시계)
         self.drive(0.0, direction * speed)
+
+
+class EscapeEnv:
+    """escape.Escape 에 센서·바퀴를 이어 줌 (12-29)"""
+
+    def __init__(self, mv):
+        self.mv = mv
+
+    def pose(self):
+        return self.mv.odom_pose()
+
+    def wheel(self):
+        return self.mv.wheel_far if self.mv.clock() - self.mv.wheel_t < 0.5 else None
+
+    def force(self):
+        f, t = self.mv.motor
+        return f if self.mv.clock() - t < 0.5 else None
+
+    def tilt(self):
+        a, t = self.mv.tilt_now
+        return a if self.mv.clock() - t < 1.0 else None
+
+    def front_clear(self, sign):
+        """막혔으면 이유 글, 비었으면 None. 앞 = 라이다·ToF(낭떠러지 포함), 뒤 = 라이다만. 출발 전엔 비용지도도 (낭떠러지·가구 자국)"""
+        mv = self.mv
+        if mv.scan is None or mv.clock() - Time.from_msg(mv.scan.header.stamp).nanoseconds * 1e-9 > 1.0:
+            return "라이다 끊김"
+        d = mv.nearest_ahead(sign)
+        if d < (ESC_FRONT if sign > 0 else ESC_BACK):
+            return f"{'앞' if sign > 0 else '뒤'} {d * 100:.0f} cm 에 라이다 점"
+        if sign > 0 and mv.tof_hits("straight") >= TOF_MIN_PTS:
+            return "앞에 ToF 점"
+        if mv.esc.move is None and mv.path_ok is not None:
+            return mv.path_ok(sign, ESC_LOOK)
+        return None
+
+    def push(self, speed, cap):
+        self.mv.esc_pub.publish(Float32MultiArray(data=[float(speed), float(cap)]))
+
+    def twist(self, sign):
+        self.mv.drive(0.0, sign * TURN_W)
+
+    def stop(self):
+        self.push(0.0, 0.0)
+        self.mv.drive(0.0, 0.0)
+
+    def say(self, text):
+        self.mv.say(text)
 
 
 # ---------------------------------------------------------------------- 혼자 실행: 여러 걸음 차례대로

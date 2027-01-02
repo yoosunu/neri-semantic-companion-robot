@@ -45,6 +45,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nbv  # noqa: E402
 import wiggle  # noqa: E402
 from mover import LASER_X, LASER_YAW, Mover, Pose2D, Stop  # noqa: E402
+
+# 돌기 → 직진처럼 이어지는 동작에서, 앞 동작이 이렇게 끝났으면 다음 동작을 안 함 (자리가 바뀌었거나 믿을 수 없음). 27-01-02 리뷰
+#   나머지 (blocked_tof · timeout 등 덜 돈 것) 는 예전처럼 이어 감: 많이 틀어졌으면 mover 가 misaligned 로 거절함
+BROKEN = ("canceled", "error", "stuck", "tilt", "no_pose", "busy")
 from sensor_msgs.msg import LaserScan, PointCloud2  # noqa: E402
 
 SCANS_AFTER = 2          # 도착 뒤 이만큼 스캔을 받으면 ⑤ 끝 (10 Hz → 0.2 s). 첫 장은 멈추는 중일 수 있어서 2장
@@ -168,6 +172,7 @@ class Stepper:
         self.scan, self.scan_n = None, 0         # 마지막 스캔, 받은 수
         self.views = []                          # 우리가 직접 그리는 스캔들 [(x, y, yaw, scan)] — 출발 + 도착마다
         self.mem = nbv.Memory(p)                 # 배우기 (지도 좌표로 기억)
+        mover.path_ok = self.path_ok             # 12-29 탈출이 밀기 전에 비용지도를 보게
         self.trail = []                          # 서 봤던 자리 [(x, y)] — 다시 고르지 않음
         self.n = 0
         self.job = None                          # 지금 발자국 기록 (dict)
@@ -411,8 +416,9 @@ class Stepper:
             if res.reason in ("no_path", "no_progress", "nav2_stuck"):
                 self.save_fail(res.reason, c)                               # 12-20: "길 없음" 순간 비용지도 그림 (원인 보기)
             hard = False                                                    # 12-20 (Jasper): ToF 로 "영영 포기" 안 함 — 일반 벌점만
-            t = self.tries.record(c["x"], c["y"], False, res.reason, hard)
-            self.mark_stuck(res)
+            t = self.tries.record(c["x"], c["y"], False, res.reason, hard, event=self.n)
+            if res.reason not in ("stuck", "tilt"):                         # 12-29: 걸린 자리는 mover 가 이미 표시, 지금 자리는 빠져나온 좋은 자리
+                self.mark_stuck(res)
             self.say(f"못 감 ({res.reason}){' · ToF 가 앞을 막음 → 이 지역 확정 포기' if hard else ''} · 이 지역 실패 {t['f']} 성공 {t['s']}")
             return self.start_settle()
         pose = self.mover.pose()
@@ -455,6 +461,10 @@ class Stepper:
         j = self.job
         if j is None:
             return
+        if res.reason in BROKEN:
+            j["r"].approach = res
+            self.arrived()                                                  # 거리로 도착인지 판단 (멀면 실패)
+            return self.final_turn()
         c = j["r"].chosen
         self.mover.go(Pose2D(c["x"], c["y"], j["line"]), "straight", stop=APPROACH_STOP, done=self.on_approached)
 
@@ -484,7 +494,7 @@ class Stepper:
             self.tries.record(c["x"], c["y"], True)
             return
         hard = False                                                        # 12-20: ToF 영구 포기 안 함
-        t = self.tries.record(c["x"], c["y"], False, "far", hard)
+        t = self.tries.record(c["x"], c["y"], False, "far", hard, event=self.n)
         self.say(f"분신에서 {d * 100:.0f} cm 떨어져 끝남 → 못 간 걸로 침{' (ToF 가 앞을 막음 → 확정 포기)' if hard else ''} · "
                  f"이 지역 실패 {t['f']} 성공 {t['s']} (여기서 본 건 그대로 씀)")
 
@@ -495,7 +505,7 @@ class Stepper:
         e = res.end
         if e is None:
             return
-        t = self.tries.record(e.x, e.y, False, "stuck_" + res.reason)
+        t = self.tries.record(e.x, e.y, False, "stuck_" + res.reason, event=self.n)
         if t["f"] >= 2 and t["s"] == 0:
             self.say(f"({e.x:+.2f}, {e.y:+.2f}) 둘레에서 두 번 막힘 → 이제 목표·빼기 자리로 안 씀")
 
@@ -510,6 +520,17 @@ class Stepper:
         if not (0 <= i < cm.info.height and 0 <= k < cm.info.width):
             return None
         return cm.data[i * cm.info.width + k]
+
+    def path_ok(self, sign, dist):
+        """12-29 탈출: 지금 방향 그대로 앞(+)/뒤(−) 로 dist 갈 때 비용지도에서 몸이 막힌 칸에 (지금보다 더) 닿나. 닿으면 이유 글"""
+        p = self.mover.pose()
+        if p is None or self.cost_msg is None:
+            return None
+        grid, info = self.cost_grid()
+        floor = min(0.0, wiggle.body_clear(grid, info, p.x, p.y, p.yaw, unknown_wall=False)[0]) - 0.005
+        x, y = p.x + sign * dist * math.cos(p.yaw), p.y + sign * dist * math.sin(p.yaw)
+        c = wiggle.line_clear(grid, info, p.x, p.y, x, y, p.yaw, unknown_wall=False)[0]
+        return None if c >= floor else f"비용지도에 막힌 칸 (몸 여유 {c * 100:+.1f} cm)"
 
     def leave(self, then):
         """지금 자리가 비싸고 (비용 ≥ ESCAPE_COST) 방금 우리가 밀고 들어온 직선이 있으면 → 그 직선 그대로 후진해서 뺀 뒤 then().
@@ -529,7 +550,7 @@ class Stepper:
             self.say(f"빼기 {r} · 비용 {self.cost_here(*self.mover_xy())}")
             then()
         self.mover.go(Pose2D(p.x, p.y, back.yaw), "turn", stop=TURN_STOP,
-                      done=lambda r: self.mover.go(back, "straight", stop=ESCAPE_STOP, done=backed))
+                      done=lambda r: backed(r) if r.reason in BROKEN else self.mover.go(back, "straight", stop=ESCAPE_STOP, done=backed))
 
     def save_fail(self, reason, goal):
         """12-20: 못 간 순간의 전역 비용지도 → logs/lab/explore/fail_<시각>_<번호>_<이유>.ppm (+ .npz 원자료).
@@ -621,7 +642,7 @@ class Stepper:
             self.say(f"빼기 {r} · 비용 {self.cost_here(*self.mover_xy())}")
             then()
         self.mover.go(Pose2D(p.x, p.y, to.yaw), "turn", stop=TURN_STOP,
-                      done=lambda r: self.mover.go(to, "straight", stop=ESCAPE_STOP, done=done))
+                      done=lambda r: done(r) if r.reason in BROKEN else self.mover.go(to, "straight", stop=ESCAPE_STOP, done=done))
 
     def turn_ok(self, grid, info, p, head):
         """p 에서 head 까지 제자리로 도는 동안 몸 여유가 지금보다 나빠지지 않나 (10° 마다 분신)"""
@@ -651,11 +672,11 @@ class Stepper:
             self.say(f"가까움 {dist:.2f} m · {math.degrees(off):.0f}° → Nav2 대신 우리가 돌고 직진")
             line_to = Pose2D(to.x, to.y, head)
             return self.mover.go(Pose2D(p.x, p.y, head), "turn", stop=TURN_STOP,
-                                 done=lambda r: self.mover.go(line_to, "straight", stop=NEAR_STOP, done=done))
+                                 done=lambda r: done(r) if r.reason in BROKEN else self.mover.go(line_to, "straight", stop=NEAR_STOP, done=done))
         if off > BEHIND and ok_turn:
             self.say(f"목표가 뒤쪽 {math.degrees(off):.0f}° → 먼저 우리가 그쪽을 보고 Nav2")
             return self.mover.go(Pose2D(p.x, p.y, head), "turn", stop=TURN_STOP,
-                                 done=lambda r: self.mover.go(to, "nav2", stop=stop, done=done))
+                                 done=lambda r: done(r) if r.reason in BROKEN else self.mover.go(to, "nav2", stop=stop, done=done))
         self.say(f"가깝거나 뒤쪽인데 몸 검사 통과 못 함 (거리 {dist:.2f} m, {math.degrees(off):.0f}°) → 그냥 Nav2")
         return self.mover.go(to, "nav2", stop=stop, done=done)
 

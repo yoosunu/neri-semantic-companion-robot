@@ -27,6 +27,11 @@
 // v8.2 ESCAPE FORCE (11-10): /whisker/force (Float32, PWM) raises the breakaway limit ONLY while whisker drives and keeps
 //      sending it (0.3 s), never above kForceMax (70). Breakaway only: once the wheel turns, the push drops to the holding
 //      PWM as before → a freed robot does not shoot off. Whisker quiet → normal limits again (Jasper 11-10: 탈출 모듈).
+// v11 (12-29, Jasper) ESCAPE = CRUISE CONTROL: /escape/drive (Float32MultiArray [speed m/s, PWM limit]) → each side raises its force
+//      slowly until its wheel really runs at that speed and drops to the table value the moment it runs faster (speed_hold.hpp).
+//      Runaway guards, all HERE (not in Python, too slow): fast drop every 50 ms / force limit ≤ pwm_max / topic silent 0.4 s → 0 /
+//      no wheel feedback 0.3 s → 0 (blind = never push) / 3 s at the limit without turning → 0 / 15 s in one go → 0.
+//      Normal driving (/cmd_vel) is unchanged; it is ignored while an escape is running.
 // v8.8 (11-28): /pantilt/state (Float32MultiArray [pan°, tilt°]) = the servos' MEASURED angles from every T:1001 line
 //      (~20 Hz, only when the board sends "pan"/"tilt"). For "my head is moving now" (voice: own servo noise) from the
 //      real servo, not from guessing travel time out of commands (11-27/28: three guessed mute rules, all wrong).
@@ -80,6 +85,7 @@
 #include "tf2_ros/transform_broadcaster.hpp"   // sends the odom → base_footprint TF
 
 #include "scr_ugv02/serial_port.hpp"           // open / write_line / read_lines (non-blocking, line framing)
+#include "scr_ugv02/speed_hold.hpp"            // v11: keep a speed, whatever force it takes (escape)
 #include "scr_ugv02/ugv02_protocol.hpp"        // make_enable_feedback(), parse_feedback() — only file that knows the JSON format
 
 using namespace std::chrono_literals;
@@ -193,6 +199,16 @@ public:
         last_force_time_ = now();
       });
 
+    // v11: escape (nodes/navigation/escape.py) — [speed m/s (+ forward), PWM limit]
+    escape_sub_ = create_subscription<std_msgs::msg::Float32MultiArray>(
+      "escape/drive", 10,
+      [this](const std_msgs::msg::Float32MultiArray::SharedPtr msg) {
+        if (msg->data.size() < 2 || !std::isfinite(msg->data[0]) || !std::isfinite(msg->data[1])) {return;}
+        escape_v_ = std::clamp(static_cast<double>(msg->data[0]), -kEscapeSpeedMax, kEscapeSpeedMax);
+        escape_cap_ = std::clamp(static_cast<double>(msg->data[1]), 0.0, pwm_max_);
+        last_escape_time_ = now();
+      });
+
     // Two heartbeats with different jobs:
     //   20 ms → on_read  : read feedback (arrives every 50 ms; read faster than it comes so nothing piles up)
     //   50 ms → on_timer : safety check. 50 ms is how OFTEN we check, NOT the timeout (0.5 s).
@@ -218,6 +234,7 @@ private:
   // heartbeat section
   void on_cmd_vel(const geometry_msgs::msg::TwistStamped::SharedPtr msg) {
     if (whisker_active()) {return;}   // v8: Whisker is handling a touch → Nav2 waits
+    if (escape_active()) {return;}    // v11: an escape push is running → nobody else steers
     apply_cmd(msg->twist.linear.x, msg->twist.angular.z);
   }
 
@@ -268,6 +285,54 @@ private:
     return last_whisker_time_.nanoseconds() != 0 && (now() - last_whisker_time_).seconds() < kWhiskerHold;
   }
 
+  bool escape_active() {
+    return last_escape_time_.nanoseconds() != 0 && (now() - last_escape_time_).seconds() < kEscapeHold;
+  }
+
+  // v11: one 50 ms tick of an escape push (straight only). Each side holds its own speed: one side on a mat, the other on the
+  // floor → different forces, same speed → goes straight.
+  void escape_step() {
+    const rclcpp::Time t = now();
+    if (!escaping_) {
+      escaping_ = true; escape_start_ = t; last_hold_time_ = t; hold_l_.reset(); hold_r_.reset();
+    }
+    const double dt = std::clamp((t - last_hold_time_).seconds(), 0.0, 0.1);
+    last_hold_time_ = t;
+    stopped_ = false;
+    last_cmd_vel_time_ = t;                                    // the /cmd_vel dead-man has nothing to do now
+    cmd_x_ = escape_v_; cmd_z_ = 0.0;
+
+    const bool blind = last_report_time_.nanoseconds() == 0 || (t - last_report_time_).seconds() > kEscapeBlind;
+    const bool too_long = (t - escape_start_).seconds() > kEscapeMax;
+    const bool off = blind || too_long || std::abs(escape_v_) < kXDeadzone;
+    if (off) {hold_l_.reset(); hold_r_.reset();}
+    if (blind || too_long) {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "escape: wheels OFF (%s)",
+        blind ? "no wheel feedback" : "15 s in one push");
+    }
+    if (drive_mode_ != "pwm") {                                // simulator / firmware PID: it holds the speed by itself
+      char json[64];
+      const double v = off ? 0.0 : escape_v_;
+      std::snprintf(json, sizeof(json), "{\"T\":1,\"L\":%.3f,\"R\":%.3f}", v, v);
+      serial_.write_line(json);
+      return;
+    }
+    const double base = forward_ff(std::abs(escape_v_));
+    wheel_l_ = Wheel{wheel_l_.meas}; wheel_r_ = Wheel{wheel_r_.meas};
+    wheel_l_.out = off ? 0.0 : hold_l_.step(escape_v_, wheel_l_.meas, base, escape_cap_, dt);
+    wheel_r_.out = off ? 0.0 : hold_r_.step(escape_v_, wheel_r_.meas, base, escape_cap_, dt);
+
+    char json[64];
+    std::snprintf(json, sizeof(json), "{\"T\":11,\"L\":%d,\"R\":%d}",
+      static_cast<int>(std::lround(wheel_l_.out)), static_cast<int>(std::lround(wheel_r_.out)));
+    if (!serial_.write_line(json)) {
+      RCLCPP_ERROR(get_logger(), "failed to write to serial port: %s", serial_.error().c_str());
+      return;
+    }
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 250, "escape: %s  ask %.2f limit %.0f | wheels %.2f %.2f%s", json,
+      escape_v_, escape_cap_, wheel_l_.meas, wheel_r_.meas, hold_l_.dead() || hold_r_.dead() ? " (stalled, off)" : "");
+  }
+
   void apply_cmd(const double x, const double z) {   // x: forward speed m/s, z: turn speed rad/s (+ = left)
     stopped_ = false;
     last_cmd_vel_time_ = now();
@@ -296,6 +361,20 @@ private:
 
   // Every 50 ms. If no /cmd_vel for cmd_timeout_ (0.5 s), send a stop command once.
   void on_timer() {
+    if (escape_active()) {   // v11
+      escape_step();
+      return;
+    }
+    if (escaping_) {         // escape just ended (or its node died) → force 0 first, then normal driving starts from scratch
+      escaping_ = false;
+      hold_l_.reset(); hold_r_.reset();
+      wheel_l_ = Wheel{}; wheel_r_ = Wheel{};
+      cmd_x_ = cmd_z_ = 0.0; turn_trim_ = 0.0; turn_trim_dir_ = 0;
+      tap_t_ = 0.0; tap_sum_x_ = tap_sum_z_ = 0.0; tap_n_ = 0; tap_x_ = tap_z_ = tap_duty_ = 0.0;
+      send_stop("escape end");
+      return;
+    }
+
     const double silent = (now() - last_cmd_vel_time_).seconds();
 
     // exception
@@ -306,8 +385,10 @@ private:
       tap_t_ = 0.0; tap_sum_x_ = tap_sum_z_ = 0.0; tap_n_ = 0; tap_x_ = tap_z_ = tap_duty_ = 0.0;   // resume = fresh tap
       send_stop("cmd_vel timeout");
     }
-    if (drive_mode_ == "pwm" && !stopped_ && whisker_active() && cmd_x_ == 0.0 && cmd_z_ == 0.0) {
-      // v8: Whisker says "stop" → PWM 0 right now (the tap mode would otherwise finish its current push)
+    if (drive_mode_ == "pwm" && !stopped_ && cmd_x_ == 0.0 && cmd_z_ == 0.0) {
+      // Exactly 0 = "stop", from anyone → PWM 0 right now and forget the collected taps.
+      //   v8: only Whisker. 2027-01-02 (review): Nav2/mover too — after slow asks, the tap mode averaged them and still pushed
+      //   PWM 35 for ~0.35 s AFTER the stop. (Nav2's undecided ± noise is never exactly 0 → still handled by the average.)
       wheel_l_ = Wheel{}; wheel_r_ = Wheel{}; turn_trim_ = 0.0; turn_trim_dir_ = 0;
       tap_t_ = 0.0; tap_sum_x_ = tap_sum_z_ = 0.0; tap_n_ = 0; tap_x_ = tap_z_ = tap_duty_ = 0.0;
       serial_.write_line("{\"T\":11,\"L\":0,\"R\":0}");
@@ -525,6 +606,7 @@ private:
 
       wheel_l_.meas = fb.left;    // v5 PWM control: "is this wheel turning?"
       wheel_r_.meas = fb.right;
+      last_report_time_ = now();  // v11: escape never pushes blind
 
       // publishing the feedbacks to ROS topics
       integrate_odom(fb);
@@ -713,13 +795,18 @@ private:
 
   // ROS handles (kept as members, otherwise they are destroyed when the constructor ends)
   scr_ugv02::SerialPort serial_;
+
   rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr cmd_vel_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr whisker_sub_;
+
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
+
   rclcpp::Publisher<sensor_msgs::msg::BatteryState>::SharedPtr battery_pub_;
   rclcpp::Publisher<sensor_msgs::msg::Imu>::SharedPtr imu_pub_;
+  
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr motor_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr pantilt_state_pub_;   // v8.8
-  rclcpp::Subscription<geometry_msgs::msg::TwistStamped>::SharedPtr whisker_sub_;
+
   rclcpp::Time last_whisker_time_{0, 0, RCL_ROS_TIME};
   double push_cap_straight_{40.0}, push_cap_turn_{55.0};   // v8.1 force limit (PWM)
   static constexpr double kWhiskerHold = 0.3;   // s, whisker keeps priority this long after its last command
@@ -734,6 +821,18 @@ private:
   rclcpp::Time oled_time_{0, 0, RCL_ROS_TIME};
   float force_{0.0f};
   rclcpp::Time last_force_time_{0, 0, RCL_ROS_TIME};
+  // v11 escape (speed hold)
+  rclcpp::Subscription<std_msgs::msg::Float32MultiArray>::SharedPtr escape_sub_;
+  static constexpr double kEscapeHold = 0.4;        // s, /escape/drive silent this long → escape over, force 0
+  static constexpr double kEscapeBlind = 0.3;       // s without a wheel report → force 0
+  static constexpr double kEscapeMax = 15.0;        // s, one push never longer
+  static constexpr double kEscapeSpeedMax = 0.10;   // m/s
+  double escape_v_{0.0}, escape_cap_{0.0};
+  bool escaping_{false};
+  scr_ugv02::SpeedHold hold_l_, hold_r_;
+  rclcpp::Time last_escape_time_{0, 0, RCL_ROS_TIME}, escape_start_{0, 0, RCL_ROS_TIME}, last_hold_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time last_report_time_{0, 0, RCL_ROS_TIME};
+
   static constexpr double kForceMax = 70.0;     // PWM, escape breakaway never above this (11-07 threshold test climbed at 70)
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   rclcpp::TimerBase::SharedPtr timer_;

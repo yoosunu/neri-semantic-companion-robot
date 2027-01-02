@@ -209,21 +209,28 @@ class Tries:
 
     def __init__(self, radius=0.30):
         self.radius = radius
-        self.items = []                          # [{"x","y","s","f","hard","why"}]
+        self.items = []                          # [{"x","y","s","f","hard","why","ev"}]  ev = 실패한 사건 번호들, f = 그 수
+        self.n_ev = 0
 
     def _near(self, x, y):
         return [t for t in self.items if math.hypot(t["x"] - x, t["y"] - y) <= self.radius]
 
-    def record(self, x, y, ok, why="", hard=False):
+    def record(self, x, y, ok, why="", hard=False, event=None):
+        """event = 사건 번호 (step 은 걸음 번호). 27-01-02 (리뷰): 한 번 못 간 걸 목표 자리와 멈춘 자리에 따로 적으면서, 둘이 가까우면
+        실패 2번으로 세어 한 번에 포기했음 → 같은 사건은 어느 지역에서 봐도 1번. 안 주면 매번 새 사건"""
         near = self._near(x, y)
         t = near[0] if near else None
         if t is None:
-            t = {"x": x, "y": y, "s": 0, "f": 0, "hard": False, "why": ""}
+            t = {"x": x, "y": y, "s": 0, "f": 0, "hard": False, "why": "", "ev": set()}
             self.items.append(t)
         if ok:
             t["s"] += 1
         else:
-            t["f"] += 1
+            if event is None:
+                self.n_ev += 1
+                event = ("auto", self.n_ev)
+            t["ev"].add(event)
+            t["f"] = len(t["ev"])
             t["why"] = why
             t["hard"] = t["hard"] or hard
         return t
@@ -235,7 +242,7 @@ class Tries:
         if any(t["hard"] for t in near):
             return 0.0
         s = sum(t["s"] for t in near)
-        f = sum(t["f"] for t in near)
+        f = len(set().union(*(t["ev"] for t in near)))
         if s == 0:
             return 1.0 if f == 0 else (0.5 if f == 1 else 0.0)
         return (s + 1) / (s + f + 1)
